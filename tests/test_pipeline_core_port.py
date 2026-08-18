@@ -26,22 +26,51 @@ def test_get_secret_env_only(monkeypatch):
     assert pc._get_secret("PIPELINE_CORE_TEST_KEY_UNSET", "fallback") == "fallback"
 
 
-def test_parse_and_filter_not_terms():
-    papers = [
-        pc.Paper(
-            arxiv_id="1", title="Diffusion models for video generation",
-            authors=[], email_domains=[], abstract="video synthesis",
-            submitted_date=None, pdf_url="", arxiv_url="",
-        ),
-        pc.Paper(
-            arxiv_id="2", title="Diffusion models for images",
-            authors=[], email_domains=[], abstract="image synthesis",
-            submitted_date=None, pdf_url="", arxiv_url="",
-        ),
+def test_safe_parse_json_array_ignores_trailing_prose_with_brackets():
+    # Observed live (2026-08-16, eval harness): judge models occasionally add
+    # a closing note referencing bracket notation (e.g. "[CLS]"), which broke
+    # the old first-"["-to-last-"]" slice by pulling in the trailing text.
+    raw = '[{"paper_id": "a", "score": 7, "reason": "ok"}]\n\nNote: several relate to the [CLS] token.'
+    assert pc.safe_parse_json_array(raw) == [{"paper_id": "a", "score": 7, "reason": "ok"}]
+
+
+def test_safe_parse_json_array_ignores_leading_prose_with_brackets():
+    raw = 'Summary [see analysis]:\n\n[{"paper_id": "a", "score": 7, "reason": "ok"}]'
+    assert pc.safe_parse_json_array(raw) == [{"paper_id": "a", "score": 7, "reason": "ok"}]
+
+
+def test_safe_parse_json_array_handles_fenced_and_garbage():
+    assert pc.safe_parse_json_array('```json\n[{"paper_id": "a", "score": 1}]\n```') == [{"paper_id": "a", "score": 1}]
+    assert pc.safe_parse_json_array("not json at all") is None
+    assert pc.safe_parse_json_array("") is None
+
+
+def test_parse_not_terms():
+    assert pc.parse_not_terms("video generation, Surveys;\nrobotics") == [
+        "video generation", "surveys", "robotics",
     ]
-    filtered, removed = pc.filter_papers_by_not_terms(papers, "video generation")
-    assert removed == 1
-    assert [p.arxiv_id for p in filtered] == ["2"]
+    assert pc.parse_not_terms("") == []
+
+
+def test_not_terms_where_builds_a_lancedb_clause():
+    """2.5: exclusion moved from a post-hoc Python filter over hydrated text
+    (the old filter_papers_by_not_terms) into a Stage 1 WHERE clause -- that
+    text doesn't exist until hydration now, and excluded rows shouldn't cost
+    a search_k slot or a hydration fetch in the first place."""
+    where = pc._not_terms_where(["video generation", "surveys"])
+    assert "title NOT LIKE '%video generation%'" in where
+    assert "abstract NOT LIKE '%video generation%'" in where
+    assert "title NOT LIKE '%surveys%'" in where
+    assert pc._not_terms_where([]) is None
+
+
+def test_not_terms_where_escapes_quotes():
+    """A brief-extracted or UI-typed term containing a quote must not break
+    the generated SQL -- _escape_sql doubles it, same as every other
+    LanceDB filter builder in this file."""
+    where = pc._not_terms_where(["o'brien"])
+    assert "o''brien" in where
+    assert where.count("'") % 2 == 0
 
 
 def test_resolve_moneyball_weights_quality_override():
@@ -49,9 +78,34 @@ def test_resolve_moneyball_weights_quality_override():
     assert pc.resolve_moneyball_weights("any") == pc.DEFAULT_MONEYBALL_WEIGHTS
 
 
+def test_resolve_moneyball_weights_ignores_stale_file_format(tmp_path, monkeypatch):
+    """train_and_deploy.py (dormant, pre-Phase-4) still emits weight_hype/weight_sniper --
+    a leftover file in that shape must not crash compute_impact() on a missing weight_paper."""
+    import json as _json
+    stale = tmp_path / "moneyball_weights.json"
+    stale.write_text(_json.dumps({"weight_fame": 0.84, "weight_hype": 0.0, "weight_sniper": 0.0, "weight_utility": 0.16}))
+    monkeypatch.chdir(tmp_path)
+    assert pc.resolve_moneyball_weights("any") == pc.DEFAULT_MONEYBALL_WEIGHTS
+
+
+def test_resolve_moneyball_weights_accepts_current_format_file(tmp_path, monkeypatch):
+    import json as _json
+    fresh = tmp_path / "moneyball_weights.json"
+    trained = {"weight_fame": 0.25, "weight_paper": 0.50, "weight_utility": 0.25}
+    fresh.write_text(_json.dumps(trained))
+    monkeypatch.chdir(tmp_path)
+    assert pc.resolve_moneyball_weights("any") == trained
+
+
 def test_cache_resource_replaced_by_lru_cache():
-    """Model/connection loaders must expose cache_clear() (functools.lru_cache), not @st.cache_resource."""
-    for loader in (pc.get_local_embed_model, pc.get_lancedb_table, pc.get_specter2_model, pc.get_cross_encoder_model):
+    """Model/connection loaders must expose cache_clear() (functools.lru_cache), not @st.cache_resource.
+
+    get_lancedb_table() itself is a plain wrapper (F11) -- it has to run
+    _check_corpus_freshness() *before* the cache lookup, which a cache hit
+    would skip entirely if the lru_cache sat directly on the public name. The
+    actual cached callable is _get_lancedb_table_cached().
+    """
+    for loader in (pc.get_local_embed_model, pc._get_lancedb_table_cached, pc.get_specter2_model, pc.get_cross_encoder_model):
         assert hasattr(loader, "cache_clear")
 
 

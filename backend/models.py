@@ -14,7 +14,7 @@ Provider = Literal[
     "openai", "gemini", "groq", "free",
     "anthropic", "openrouter", "ollama_local", "ollama_cloud",
 ]
-DateRange = Literal["Last 3 Days", "Last Week", "Last Month", "Last 3 Months", "All Time"]
+DateRange = Literal["Last 3 Days", "Last Week", "Last Month", "Last 3 Months", "Last 2 Years"]
 
 
 class SearchRequest(BaseModel):
@@ -24,7 +24,7 @@ class SearchRequest(BaseModel):
     exclude: str = Field("", description="Topics to exclude (the 'NOT looking for' box)")
     date_range: DateRange = Field("Last Month", description="Recency window")
     provider: Provider = Field("free", description="Reasoning provider")
-    top_n: int = Field(5, ge=1, le=10, description="How many top papers to highlight with a plain-English summary")
+    max_results: int = Field(20, ge=1, le=20, description="How many top-ranked papers to recommend (out of however many classify as relevant); also caps how many get a plain-English summary (at most 10)")
     api_key: Optional[str] = Field(None, description="Provider API key (in-memory only, never persisted)")
     model: Optional[str] = Field(None, description="Chat model id for the chosen provider")
 
@@ -40,8 +40,9 @@ class PaperOut(BaseModel):
     abstract: str
     arxiv_url: str
     pdf_url: Optional[str] = None
-    score: float  # -1 means "too new to rate" (mirrors app.py's sentinel)
+    score: float  # -1 for either sentinel below (too_new or gated) -- never a real negative score
     too_new: bool
+    gated: bool = False  # Phase 4/M12: cohort uninformative for this field+age -- "ranked by relevance" state, distinct from too_new
     focus: Literal["primary", "secondary", "off-topic"]
     relevance: float  # 0..1
     # "cross_encoder" = focus/relevance came from an absolute threshold on a real
@@ -52,7 +53,7 @@ class PaperOut(BaseModel):
     relevance_basis: Literal["cross_encoder", "embedding"] = "embedding"
     evidence: List[str] = Field(default_factory=list)  # top matched abstract sentences (docs/asta-ui-comparison-design.md §5)
     why: List[str] = Field(default_factory=list)
-    summary: Optional[str] = None  # plain-English summary (LLM providers only, top_n papers only)
+    summary: Optional[str] = None  # plain-English summary (LLM providers only, top 10 of max_results only)
 
 
 class CriterionOut(BaseModel):

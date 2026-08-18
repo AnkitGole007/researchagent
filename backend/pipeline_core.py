@@ -22,23 +22,24 @@ try:
     load_dotenv()
 except ImportError:
     pass
+import bisect
 import hashlib
 import json
 import logging
 import math
 import random
 import re
+import statistics
 import textwrap
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from functools import lru_cache
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import requests
-from requests.adapters import HTTPAdapter
 
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 os.environ.setdefault("TRANSFORMERS_TIMEOUT", "120")
@@ -83,27 +84,160 @@ except ImportError:
 
 MIN_FOR_PREDICTION = 20
 
+# Phase 4 (moneyball-cross-domain-design.md 3.4): 0.84/0.16 withdrawn -- no
+# evidence supported it, and it left the LLM term structurally unable to
+# overcome field membership (see 2.3). New starting point: fame 0.30,
+# paper-signal 0.45, utility 0.25, measured against task 0.4's real
+# distributions. weight_fame is the *day-0* weight -- it decays linearly to
+# zero by FAME_DECAY_DAYS (M5), applied uniformly regardless of quality_modifier.
 DEFAULT_MONEYBALL_WEIGHTS = {
-    "weight_fame": 0.84,
-    "weight_hype": 0.0,
-    "weight_sniper": 0.0,
-    "weight_utility": 0.16,
+    "weight_fame": 0.30,
+    "weight_paper": 0.45,
+    "weight_utility": 0.25,
 }
 
-# QIL quality_modifier -> LanceDB pre-filter (B1, Job 1).
+# QIL quality_modifier -> LanceDB pre-filter (B1, Job 1). "recent"/"emerging" are
+# static -- measured live 2026-08-16: "emerging"'s citation_count < 20 clause is
+# nearly a no-op (only 0.94% of the corpus even reaches citation_count>=2) but
+# isn't destructively over-restrictive the way influential/classic were, so it's
+# left alone. "influential"/"classic" are resolved dynamically -- see
+# resolve_quality_lancedb_filter() below; QUALITY_LANCEDB_FILTERS itself only
+# covers the two that are safe as fixed constants.
 QUALITY_LANCEDB_FILTERS = {
     "recent": "year >= 2023",
-    "influential": "citation_count >= 50",
     "emerging": "year >= 2023 AND citation_count < 20",
-    "classic": "year <= 2018",
 }
+
+# Retrieval's own 2-year window (D4/Phase 3's retention cutoff), independent of
+# data_pipeline's copy of the same number -- avoids a backend->data_pipeline
+# import for one constant. Used only as a binary-search upper bound for
+# _classic_date_cutoff() below, not as a fixed-fraction cutoff -- measured live
+# 2026-08-16 that the corpus's real oldest content (2025-05-20) doesn't reach
+# anywhere near this nominal window, so a fixed fraction of it still returned
+# zero rows; the actual corpus age distribution has to be queried, not assumed.
+RETRIEVAL_WINDOW_DAYS = 730
+# Percentile target for "classic": the oldest CLASSIC_AGE_PERCENTILE% of
+# whatever's actually in the corpus right now, not the oldest % of the nominal window.
+CLASSIC_AGE_PERCENTILE = 10.0
+# Percentile target for "influential", applied to max_author_citations (NOT
+# citation_count -- see the docstring below for why).
+INFLUENTIAL_FAME_PERCENTILE = 90.0
+
+
+def _classic_date_cutoff(target_percentile: float = CLASSIC_AGE_PERCENTILE) -> Optional[str]:
+    """
+    Corpus-relative cutoff for "classic": the date at/below which the oldest
+    target_percentile% of the corpus's ACTUAL submitted_date range falls.
+    Computed via binary search over count_rows() (cheap -- submitted_date is
+    already scalar-indexed, F10) rather than pulling all dates into Python, and
+    cached per-process like get_lancedb_table/load_cohort_stats since the
+    corpus's age distribution shifts slowly, not per-request.
+    """
+    table = get_lancedb_table()
+    if table is None:
+        return None
+    total = table.count_rows()
+    if total == 0:
+        return None
+    target = total * target_percentile / 100
+
+    # count(days_back) is monotonically NON-INCREASING as days_back grows (an
+    # older cutoff can only match the same or fewer rows) -- want the LARGEST
+    # days_back that still clears the target count, so search right while the
+    # condition holds and left once it fails. (Caught a mirror-image version of
+    # this bug -- hi=mid-1 on the holding branch -- via the unit test before it
+    # ever ran against real data; that version always returned the outer bound.)
+    lo, hi = 0, RETRIEVAL_WINDOW_DAYS + 30  # +30: slack past the nominal window, harmless if never needed
+    result_days = 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cutoff = (datetime.now() - timedelta(days=mid)).strftime("%Y-%m-%d")
+        count = table.count_rows(filter=f"submitted_date <= '{cutoff}' AND submitted_date != ''")
+        if count >= target:
+            result_days = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return (datetime.now() - timedelta(days=result_days)).strftime("%Y-%m-%d")
+
+
+@lru_cache(maxsize=1)
+def _cached_classic_date_cutoff() -> Optional[str]:
+    return _classic_date_cutoff()
+
+
+def _percentile_value(histogram: List[List[int]], n: int, target_percentile: float) -> int:
+    """
+    Inverse of _midrank_percentile: given a sorted [[value, count], ...]
+    histogram, find the smallest value V such that at least target_percentile
+    percent of the cohort has value <= V. Turns a target selectivity (e.g. "top
+    10% by fame") into a concrete threshold for a LanceDB WHERE clause, since
+    LanceDB filters are boolean expressions, not aggregate/percentile queries.
+    """
+    if n <= 0 or not histogram:
+        return 0
+    target_rank = target_percentile / 100 * n
+    cumulative = 0
+    for value, count in histogram:
+        cumulative += count
+        if cumulative >= target_rank:
+            return value
+    return histogram[-1][0]
+
+
+def resolve_quality_lancedb_filter(quality_modifier: str) -> Optional[str]:
+    """
+    "influential" and "classic" used to be fixed absolute thresholds
+    (citation_count >= 50, year <= 2018) -- measured live 2026-08-16 against
+    the real 389,965-row corpus and found both nearly non-functional:
+
+    - citation_count >= 50 matched only 21 rows corpus-wide (0.0054%), almost
+      independent of query topic, because 92.55% of the corpus has
+      citation_count = 0 -- most papers are too recent to have accrued real
+      citations yet (the exact same data-sparsity finding Phase 4 already made
+      for Moneyball scoring, PAPER_SIGNAL_FRAC_ZERO_GATE, now shown to also
+      break a Stage 1 retrieval pre-filter, not just a Stage 5 scoring term).
+      A pure percentile-of-citation_count doesn't fix this either -- even p99
+      is only citation_count >= 2, still nearly degenerate. max_author_citations
+      (Phase 3's author-fame enrichment) is a far richer signal on this same
+      corpus (only ~18% zero, 13,417 distinct values, a smooth percentile
+      curve) -- "influential" is resolved against that instead.
+    - year <= 2018 matched only 2 rows corpus-wide, because the corpus is
+      retention-pruned to a rolling ~RETRIEVAL_WINDOW_DAYS window (D4) -- an
+      absolute pre-2019 cutoff is structurally incompatible with that, not a
+      threshold-tuning problem. First fix attempt used a fixed fraction of the
+      *nominal* 2-year window, which ALSO returned zero rows live: the corpus's
+      real oldest content (measured 2026-08-16: 2025-05-20) doesn't reach
+      anywhere near the nominal window, so "classic" needs the corpus's ACTUAL
+      age distribution queried, not assumed -- see _classic_date_cutoff(),
+      same percentile philosophy as "influential" above, just over dates
+      instead of a cohort_stats histogram. This is still a real, documented
+      compromise: it delivers the oldest ~10% of what's currently in the
+      corpus, not landmark pre-2019 papers, because the corpus cannot serve
+      those at all under the current retention design.
+    """
+    if quality_modifier == "influential":
+        stats = load_cohort_stats()
+        cohort = stats.get("fame:global|any")
+        if not cohort:
+            return None  # cohort_stats batch job hasn't run yet -- degrade to no filter, not a broken one
+        threshold = _percentile_value(cohort["histogram"], cohort["n"], INFLUENTIAL_FAME_PERCENTILE)
+        return f"max_author_citations >= {threshold}"
+    if quality_modifier == "classic":
+        cutoff = _cached_classic_date_cutoff()
+        return f"submitted_date <= '{cutoff}'" if cutoff else None
+    return QUALITY_LANCEDB_FILTERS.get(quality_modifier)
 
 # QIL quality_modifier -> Moneyball weight override (B1, Job 2). "recent" uses an
 # additive recency bonus instead (RECENCY_BONUS_MAX in predict_citations_direct).
+# Mechanically carried forward from the pre-Phase-4 fame:utility ratios (not
+# independently re-measured -- task 0.4 only measured the DEFAULT distribution):
+# each override's original fame-vs-utility emphasis is preserved, with the
+# freed weight split into fame:paper using DEFAULT's own 30:45 (2:3) ratio.
 QUALITY_MONEYBALL_WEIGHTS = {
-    "influential": {"weight_fame": 0.95, "weight_hype": 0.0, "weight_sniper": 0.0, "weight_utility": 0.05},
-    "emerging": {"weight_fame": 0.30, "weight_hype": 0.0, "weight_sniper": 0.0, "weight_utility": 0.70},
-    "classic": {"weight_fame": 0.90, "weight_hype": 0.0, "weight_sniper": 0.0, "weight_utility": 0.10},
+    "influential": {"weight_fame": 0.38, "weight_paper": 0.57, "weight_utility": 0.05},
+    "emerging":    {"weight_fame": 0.12, "weight_paper": 0.18, "weight_utility": 0.70},
+    "classic":     {"weight_fame": 0.36, "weight_paper": 0.54, "weight_utility": 0.10},
 }
 
 # Recalibrated for gte-reranker-modernbert-base (was 0.55/0.25, tuned for
@@ -115,7 +249,6 @@ QUALITY_MONEYBALL_WEIGHTS = {
 PRIMARY_THRESHOLD: float = 0.68
 SECONDARY_THRESHOLD: float = 0.60
 _CE_MAX_ABSTRACT_CHARS: int = 1500
-DB_FETCH_LIMIT = 20_000
 RECENCY_BONUS_MAX = 15.0
 
 # Stage 1 RRF fusion constant. 60 is the common empirical default, but
@@ -124,12 +257,10 @@ RECENCY_BONUS_MAX = 15.0
 # Approach A1. Lower = more weight to top ranks; higher = more consensus-seeking.
 RRF_K = 45
 
-# Stage 5/6/7 concurrency budgets (T-68/T-69, docs/reranking-stage-latency-design.md).
-# Two separate pools, never one shared: a stalled/rate-limited LLM provider must
-# not starve S2 fetches and vice versa. S2's authenticated-tier rate limit isn't
-# documented anywhere in this repo (only the 1 req/sec unauthenticated/Bulk-API
-# limit, B-09) so this stays conservative and env-tunable rather than guessed.
-S2_MAX_CONCURRENCY = int(os.getenv("S2_MAX_CONCURRENCY", "2"))
+# Stage 5/6/7 LLM concurrency budget (T-68/T-69, docs/reranking-stage-latency-design.md).
+# S2_MAX_CONCURRENCY (the old second pool for live S2 fame lookups) is gone as
+# of Phase 4 -- fame/citations are corpus-sourced now, no live S2 call in the
+# scoring request path (moneyball-cross-domain-design.md 4.1).
 LLM_MAX_CONCURRENCY = int(os.getenv("LLM_MAX_CONCURRENCY", "5"))
 
 # Every LLM SDK used in call_llm() defaults to a 600s (10 minute!) read timeout,
@@ -194,7 +325,9 @@ class LLMConfig:
     api_key: str
     model: str
     api_base: Optional[str]
-    provider: str = "openai"  # "openai", "gemini", "groq", or "free_local"
+    provider: str = "openai"  # "openai", "gemini", "groq", "vertex_gemini", or "free_local"
+    vertex_project: Optional[str] = None
+    vertex_location: Optional[str] = None
 
 
 @dataclass
@@ -226,6 +359,28 @@ class Paper:
     reproducibility_score: int = 0
     paper_type_tag: Optional[str] = None
     cross_encoder_score: Optional[float] = None
+    max_author_citations: int = 0    # corpus-sourced fame signal (Phase 4, 4.1) -- no live S2 call
+    citation_count: int = 0          # the paper's own citations, corpus-sourced
+    author_count: int = 1
+    fields_of_study: Optional[List[str]] = None
+    enriched_at: Optional[str] = None  # "" = never Stage-3-enriched -- distinguishes "unavailable" from "genuinely 0" (4.2)
+
+
+@dataclass
+class _Stage1Hit:
+    """
+    Id + rank/score metadata for one Stage 1/2 candidate, before hydration
+    (2.4) -- title/abstract/authors/etc. don't exist yet at this point, unlike
+    a full Paper. hydrate_papers() converts a list of these into real Papers
+    for exactly the ids that survive the Stage 2 cut, instead of the old
+    up-front pool fetch (F1).
+    """
+    arxiv_id: str
+    bm25_rank: Optional[int]
+    faiss_rank: Optional[int]
+    rrf_score: float
+    retrieval_source: str
+    semantic_relevance: Optional[float]  # 1 - _distance (D9), or None for FTS-only rows (D10)
 
 
 # =========================
@@ -251,8 +406,11 @@ def get_date_range(option: str) -> (date, date):
         return today - timedelta(days=30), today
     elif option == "Last 3 Months":
         return today - timedelta(days=90), today
-    elif option == "All Time":
-        return date(2000, 1, 1), today
+    elif option == "Last 2 Years":
+        # D4: 2-year window replaces "All Time" -- both the longest UI range
+        # and the corpus retention cutoff (docs/data-pipeline-redesign.md).
+        # "All Time" implied coverage a rolling-window corpus never had.
+        return today - timedelta(days=730), today
     else:
         raise ValueError(f"Unknown date range option: {option}")
 
@@ -276,7 +434,18 @@ _STATE: Dict[str, Any] = {}
 
 
 def _check_corpus_freshness(state: Optional[Dict[str, Any]] = None) -> None:
-    """Check R2 for corpus updates at most every 30 min per process; reloads in-place."""
+    """
+    Check R2 for corpus updates at most every 30 min per process; reloads in-place.
+
+    Skips entirely when CORPUS_DATA_DIR is set (local dev override) -- matches
+    download_corpus_artifacts()'s own guard. Without this, wiring this function
+    into get_lancedb_table() (F11/1.7) made every local-dev run hit real R2 on
+    the first cold-throttle call regardless of the local override, which is
+    where a live 500 on /api/health surfaced during Phase 2 verification.
+    """
+    if os.environ.get("CORPUS_DATA_DIR"):
+        return
+
     import boto3
 
     state = _STATE if state is None else state
@@ -312,7 +481,7 @@ def _check_corpus_freshness(state: Optional[Dict[str, Any]] = None) -> None:
 
         if old_etag:
             logging.info("[corpus] New corpus data available — refreshing (LanceDB reconnects lazily)...")
-            get_lancedb_table.cache_clear()
+            _get_lancedb_table_cached.cache_clear()
 
         state["_corpus_etag"] = new_etag
         state["_freshness_checked_at"] = now
@@ -377,6 +546,25 @@ def download_corpus_artifacts(state: Optional[Dict[str, Any]] = None) -> None:
         logging.warning("[download_corpus_artifacts] build_meta.json sync failed: %s", e)
 
 
+def read_build_meta() -> Dict[str, Any]:
+    """
+    Read build_meta.json for /api/health (F12) -- checks get_corpus_dir() first
+    (where download_corpus_artifacts() puts the R2-synced copy in production),
+    then falls back to the repo-local data_pipeline/build_meta.json (where
+    build_index.py writes it directly in local dev, a different path when
+    CORPUS_DATA_DIR is set). Returns {} if neither exists -- never raises.
+    """
+    import pathlib
+    for candidate in (get_corpus_dir() / "build_meta.json", pathlib.Path("data_pipeline/build_meta.json")):
+        if candidate.exists():
+            try:
+                with open(candidate, "r", encoding="utf-8") as fh:
+                    return json.load(fh)
+            except (OSError, json.JSONDecodeError):
+                continue
+    return {}
+
+
 def build_query_brief(research_brief: str, not_looking_for: str) -> str:
     research_brief = research_brief.strip()
     not_looking_for = not_looking_for.strip()
@@ -396,22 +584,6 @@ def parse_not_terms(not_text: str) -> List[str]:
         return []
     parts = re.split(r"[,\n;]+", not_text)
     return [p.strip().lower() for p in parts if p.strip()]
-
-
-def filter_papers_by_not_terms(papers: List[Paper], not_text: str) -> (List[Paper], int):
-    terms = parse_not_terms(not_text)
-    if not terms or not papers:
-        return papers, 0
-
-    filtered: List[Paper] = []
-    removed = 0
-    for p in papers:
-        text = f"{p.title} {p.abstract}".lower()
-        if any(term in text for term in terms):
-            removed += 1
-        else:
-            filtered.append(p)
-    return filtered, removed
 
 
 def filter_papers_by_venue(
@@ -451,80 +623,96 @@ def extract_venue(comment: str) -> Optional[str]:
     return None
 
 
-def fetch_papers_from_lancedb(
-    start_date: date,
-    end_date: date,
-    category_filter: Optional[str] = None,
-    subcats: Optional[List[str]] = None,
-) -> List[Paper]:
-    """Fetch papers from LanceDB on R2. Most-recent first, capped at DB_FETCH_LIMIT."""
+def _parse_submitted_date(raw: str) -> datetime:
+    """Shared date-parsing for hydrate_papers -- was duplicated with the old
+    fetch_papers_from_lancedb; now lives in exactly one place."""
+    raw = str(raw or "")
+    date_str = raw if (len(raw) >= 4 and raw[:4].isdigit()) else "2024-01-01"
+    if "T" not in date_str:
+        date_str = date_str + "T00:00:00"
+    try:
+        return datetime.fromisoformat(date_str.replace("Z", "+00:00"))
+    except Exception:
+        return datetime(2024, 1, 1)
+
+
+def count_papers_in_range(start_date: date, end_date: date) -> int:
+    """
+    Cheap existence check for the UI's "Fetch & Filter" step (F1/2.2) -- a
+    scalar-indexed count, not a fetch. Replaces the old up-front hydrated pool
+    fetch (up to 20,000 rows) that existed only to answer "is there anything
+    in this date range at all" and to seed a pool Stage 1 no longer needs
+    (search now scopes directly off start_date/end_date, see
+    select_embedding_candidates).
+    """
+    table = get_lancedb_table()
+    if table is None:
+        return 0
+    where_str = (
+        f"submitted_date >= '{start_date.isoformat()}' AND "
+        f"submitted_date <= '{end_date.isoformat()}T23:59:59'"
+    )
+    try:
+        return table.count_rows(filter=where_str)
+    except Exception as exc:
+        logging.error("[count_papers_in_range] Query failed: %s", exc)
+        return 0
+
+
+def hydrate_papers(hits: List["_Stage1Hit"]) -> List[Paper]:
+    """
+    Fetch full rows (title/abstract/authors/etc.) for exactly the ids that
+    survived the Stage 2 cut (2.4) -- previously up to 20,000 rows were
+    hydrated up front before any ranking happened; now it's ~200, after.
+    """
+    if not hits:
+        return []
     table = get_lancedb_table()
     if table is None:
         return []
 
-    from data_pipeline.schema import _escape_sql
+    from data_pipeline.schema import _escape_sql, query_table
 
-    filter_parts = [
-        f"submitted_date >= '{start_date.isoformat()}'",
-        f"submitted_date <= '{end_date.isoformat()}T23:59:59'",
-    ]
-    if category_filter and category_filter != "All":
-        filter_parts.append(f"fields_of_study LIKE '%{_escape_sql(category_filter)}%'")
-
-    if subcats and category_filter != "All":
-        or_clauses = []
-        for cat_code in subcats:
-            cat_name = ARXIV_CODE_TO_NAME.get(cat_code, cat_code)
-            words = [w for w in cat_name.split() if w.lower() not in ("and", "or", "of")]
-            if words:
-                keyword = _escape_sql(words[0] if len(words) == 1 else " ".join(words[:2]))
-                safe_code = _escape_sql(cat_code)
-                or_clauses.append(
-                    f"(title LIKE '%{keyword}%' OR abstract LIKE '%{keyword}%' "
-                    f"OR fields_of_study LIKE '%{safe_code}%')"
-                )
-        if or_clauses:
-            filter_parts.append("(" + " OR ".join(or_clauses) + ")")
-
-    where_str = " AND ".join(filter_parts)
+    id_list = ", ".join(f"'{_escape_sql(h.arxiv_id)}'" for h in hits)
     cols = [
         "arxiv_id", "title", "abstract", "authors", "submitted_date",
-        "pdf_url", "arxiv_url", "venue", "source", "fields_of_study",
+        "pdf_url", "arxiv_url", "venue", "source",
+        "max_author_citations", "citation_count", "author_count", "fields_of_study", "enriched_at",
     ]
-
     try:
-        from data_pipeline.schema import query_table
-        # ponytail: no server-side ORDER BY/LIMIT push-down on this lance scan (text
-        # columns only, no vector) — fine at current corpus size; if "All Time" + "All"
-        # category ever OOMs, page via submitted_date instead of scanning-then-head().
-        df = query_table(table, filter=where_str, columns=cols)
+        df = query_table(table, filter=f"arxiv_id IN ({id_list})", columns=cols)
     except Exception as exc:
-        logging.error("[fetch_papers_from_lancedb] Query failed: %s", exc)
+        logging.error("[hydrate_papers] Query failed: %s", exc)
         return []
 
-    df = df.sort_values("submitted_date", ascending=False).head(DB_FETCH_LIMIT)
+    rows_by_id = {str(r.get("arxiv_id") or ""): r for _, r in df.iterrows()}
 
     papers: List[Paper] = []
-    for _, r in df.iterrows():
-        raw = str(r.get("submitted_date") or "")
-        date_str = raw if (len(raw) >= 4 and raw[:4].isdigit()) else "2024-01-01"
-        if "T" not in date_str:
-            date_str = date_str + "T00:00:00"
-        try:
-            submitted = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
-        except Exception:
-            submitted = datetime(2024, 1, 1)
+    for h in hits:
+        r = rows_by_id.get(h.arxiv_id)
+        if r is None:
+            continue  # id vanished between Stage 1 and hydration (rare race) -- skip, don't crash
         papers.append(Paper(
-            arxiv_id=str(r.get("arxiv_id") or ""),
+            arxiv_id=h.arxiv_id,
             title=str(r.get("title") or ""),
             authors=json.loads(str(r.get("authors") or "[]")),
             email_domains=[],
             abstract=str(r.get("abstract") or ""),
-            submitted_date=submitted,
+            submitted_date=_parse_submitted_date(r.get("submitted_date")),
             pdf_url=str(r.get("pdf_url") or ""),
             arxiv_url=str(r.get("arxiv_url") or ""),
             venue=r.get("venue") or None,
             source=r.get("source") or None,
+            retrieval_source=h.retrieval_source,
+            bm25_rank=h.bm25_rank,
+            faiss_rank=h.faiss_rank,
+            rrf_score=h.rrf_score,
+            semantic_relevance=h.semantic_relevance,
+            max_author_citations=int(r.get("max_author_citations") or 0),
+            citation_count=int(r.get("citation_count") or 0),
+            author_count=int(r.get("author_count") or 0) or 1,
+            fields_of_study=json.loads(str(r.get("fields_of_study") or "[]")),
+            enriched_at=r.get("enriched_at") or "",
         ))
     return papers
 
@@ -533,7 +721,50 @@ def fetch_papers_from_lancedb(
 # Generic LLM call + JSON helper
 # =========================
 
-def call_llm(prompt: str, llm_config: LLMConfig, label: str = "") -> str:
+def get_vertex_llm_config(stage: str) -> Optional[LLMConfig]:
+    """Server-side Vertex config for the free tier's Stage 5/6 upgrade (ADC-based,
+    no user key). None if disabled/unconfigured/SDK missing -- caller falls back
+    to the existing heuristic path. `stage` selects a per-stage model override."""
+    if genai is None:
+        return None
+    if _get_secret("VERTEX_FREE_TIER_ENABLED", "true").lower() in ("0", "false", "no"):
+        return None
+    project = _get_secret("VERTEX_PROJECT_ID")
+    if not project:
+        return None
+    location = _get_secret("VERTEX_LOCATION", "us-central1")
+    model = _get_secret(f"VERTEX_{stage.upper()}_MODEL", "gemini-2.5-flash-lite")
+    return LLMConfig(
+        api_key="vertex-adc",  # non-empty sentinel only to pass call_llm's key-truthiness guard -- never read by the vertex_gemini branch
+        model=model,
+        api_base=None,
+        provider="vertex_gemini",
+        vertex_project=project,
+        vertex_location=location,
+    )
+
+
+def _parse_genai_response(response) -> str:
+    """Shared response-unwrap for the gemini and vertex_gemini branches below --
+    identical google-genai response shape either way, only the client differs."""
+    if hasattr(response, "candidates") and response.candidates:
+        cand = response.candidates[0]
+        if hasattr(cand, "content") and hasattr(cand.content, "parts"):
+            texts = [part.text for part in cand.content.parts if getattr(part, "text", None)]
+            if texts:
+                return "".join(texts)
+    return getattr(response, "text", "")
+
+
+def call_llm(
+    prompt: str, llm_config: LLMConfig, label: str = "", max_output_tokens: Optional[int] = None,
+) -> str:
+    """max_output_tokens is opt-in and currently only wired for the gemini/
+    vertex_gemini branches (the eval harness's judge calls, which found live
+    that Gemini's default output ceiling truncates a large batched JSON-array
+    response before it can close -- a silently unparseable, not just short,
+    result). None preserves each SDK's own default for every existing caller;
+    no production call site passes this yet."""
     if not llm_config or not llm_config.api_key or not llm_config.api_key.strip():
         return ""
 
@@ -584,14 +815,22 @@ def call_llm(prompt: str, llm_config: LLMConfig, label: str = "") -> str:
                     api_key=llm_config.api_key,
                     http_options=genai_types.HttpOptions(timeout=LLM_CALL_TIMEOUT_S * 1000),
                 )
-                response = client.models.generate_content(model=llm_config.model, contents=prompt)
-                if hasattr(response, "candidates") and response.candidates:
-                    cand = response.candidates[0]
-                    if hasattr(cand, "content") and hasattr(cand.content, "parts"):
-                        texts = [part.text for part in cand.content.parts if getattr(part, "text", None)]
-                        if texts:
-                            return "".join(texts)
-                return getattr(response, "text", "")
+                gen_config = genai_types.GenerateContentConfig(max_output_tokens=max_output_tokens) if max_output_tokens else None
+                response = client.models.generate_content(model=llm_config.model, contents=prompt, config=gen_config)
+                return _parse_genai_response(response)
+
+            elif llm_config.provider == "vertex_gemini":
+                if genai is None:
+                    raise RuntimeError("Vertex provider selected but google-genai package is not installed.")
+                client = genai.Client(
+                    vertexai=True,
+                    project=llm_config.vertex_project,
+                    location=llm_config.vertex_location,
+                    http_options=genai_types.HttpOptions(timeout=LLM_CALL_TIMEOUT_S * 1000),
+                )
+                gen_config = genai_types.GenerateContentConfig(max_output_tokens=max_output_tokens) if max_output_tokens else None
+                response = client.models.generate_content(model=llm_config.model, contents=prompt, config=gen_config)
+                return _parse_genai_response(response)
 
             elif llm_config.provider == "groq":
                 from groq import Groq
@@ -627,15 +866,22 @@ def safe_parse_json_array(raw: str) -> Optional[List[Dict[str, Any]]]:
             lines = lines[:-1]
         text = "\n".join(lines).strip()
 
-    start = text.find("[")
-    end = text.rfind("]")
-    if start != -1 and end != -1 and end > start:
+    # First/last "[" and "]" is fragile: any leading or trailing prose
+    # containing a bracket (e.g. "the [CLS] token") makes the naive slice
+    # include non-JSON text and fail to parse the whole array. Instead, try
+    # raw_decode from every "[" candidate -- it parses just the JSON value
+    # starting there and ignores whatever comes after or before.
+    idx = -1
+    while True:
+        idx = text.find("[", idx + 1)
+        if idx == -1:
+            break
         try:
-            parsed = json.loads(text[start:end + 1])
+            parsed, _ = json.JSONDecoder().raw_decode(text, idx)
             if isinstance(parsed, list):
                 return parsed
         except (json.JSONDecodeError, ValueError):
-            pass
+            continue
 
     try:
         parsed = json.loads(text)
@@ -677,7 +923,7 @@ def cosine_similarity(vec1: List[float], vec2: List[float]) -> float:
 
 
 @lru_cache(maxsize=1)
-def get_lancedb_table():
+def _get_lancedb_table_cached():
     """Connect to LanceDB (R2 via env vars, or local CORPUS_DATA_DIR) and return the papers table."""
     local_path = os.environ.get("CORPUS_DATA_DIR") or None
     try:
@@ -687,6 +933,18 @@ def get_lancedb_table():
     except Exception as exc:
         logging.error("[LanceDB] Connection failed: %s", exc)
         return None
+
+
+def get_lancedb_table():
+    """
+    Cached table handle (F11) -- _check_corpus_freshness() has to run *before*
+    the cache lookup, not inside the cached function, since a cache hit skips
+    the function body entirely. Without this call, a process opens the table
+    once and serves that exact version forever (no TTL, no invalidation ever
+    runs), oblivious to anything the pipeline writes afterward.
+    """
+    _check_corpus_freshness()
+    return _get_lancedb_table_cached()
 
 
 # =========================
@@ -742,140 +1000,43 @@ def get_specter2_model():
         return None, None
 
 
-def specter2_vector_rerank(
-    papers: List[Paper],
-    query_brief: str,
-    n2: int = 300,
-    paper_vectors: Optional[Dict[str, list]] = None,
-) -> List[Paper]:
-    """
-    Stage 2 reranker — asymmetric SPECTER2 retrieval with a LanceDB-vector fast path.
-    Fast path:   paper_vectors provided -> ~0.05s for 1200 papers
-    Slow path:   paper_vectors empty -> live SPECTER2 encode for all papers (~60s/1200)
-    Fallback:    SPECTER2 model unavailable -> return [] so caller uses MiniLM path
-    Sets p.semantic_relevance on each paper.
-    """
-    if not papers:
-        return []
-
-    model, tokenizer = get_specter2_model()
-    if model is None or tokenizer is None:
-        return []
-
-    import torch
-
-    try:
-        model.set_active_adapters("specter2_adhoc_query")
-    except Exception as e:
-        print(f"[SPECTER2] Warning: Could not set active adapter: {e}")
-
-    def _encode_batch(texts: List[str], batch_size: int = 32) -> np.ndarray:
-        all_vecs = []
-        for i in range(0, len(texts), batch_size):
-            batch = texts[i:i + batch_size]
-            inputs = tokenizer(
-                batch, padding=True, truncation=True, return_tensors="pt",
-                max_length=512, return_token_type_ids=False,
-            )
-            with torch.no_grad():
-                output = model(**inputs)
-            vecs = output.last_hidden_state[:, 0, :].cpu().float().numpy()
-            all_vecs.append(vecs)
-        return np.vstack(all_vecs)
-
-    try:
-        q_vecs = _encode_batch([query_brief])
-        q_vec = q_vecs[0]
-        q_norm = np.linalg.norm(q_vec)
-        if q_norm > 0:
-            q_vec = q_vec / q_norm
-
-        have_lancedb_vecs = bool(paper_vectors)
-
-        if have_lancedb_vecs:
-            indexed_papers: List[Paper] = []
-            indexed_vecs_list: List[np.ndarray] = []
-            unindexed_papers: List[Paper] = []
-
-            for p in papers:
-                vec = (paper_vectors or {}).get(p.arxiv_id)
-                if vec is not None:
-                    arr = np.array(vec, dtype="float32")
-                    if arr.shape[0] == q_vec.shape[0]:
-                        indexed_papers.append(p)
-                        indexed_vecs_list.append(arr)
-                        continue
-                unindexed_papers.append(p)
-
-            if indexed_papers:
-                indexed_vecs = np.vstack(indexed_vecs_list).astype("float32")
-                norms = np.linalg.norm(indexed_vecs, axis=1, keepdims=True)
-                norms = np.where(norms == 0, 1.0, norms)
-                indexed_vecs = indexed_vecs / norms
-                indexed_sims = indexed_vecs @ q_vec
-            else:
-                indexed_sims = np.array([], dtype="float32")
-
-            if unindexed_papers:
-                sep = tokenizer.sep_token or " "
-                unindexed_texts = [p.title + sep + (p.abstract if p.abstract else "") for p in unindexed_papers]
-                unindexed_vecs = _encode_batch(unindexed_texts)
-                norms = np.linalg.norm(unindexed_vecs, axis=1, keepdims=True)
-                norms = np.where(norms == 0, 1.0, norms)
-                unindexed_vecs = unindexed_vecs / norms
-                unindexed_sims = unindexed_vecs @ q_vec
-            else:
-                unindexed_sims = np.array([], dtype="float32")
-
-            all_papers = indexed_papers + unindexed_papers
-            all_sims = np.concatenate([indexed_sims, unindexed_sims])
-            scored = []
-            for p, sim in zip(all_papers, all_sims):
-                p.semantic_relevance = float(sim)
-                scored.append((float(sim), p))
-
-            n_live = len(unindexed_papers)
-            if n_live:
-                print(f"[SPECTER2 Stage 2] fast-path: {len(indexed_papers)} precomputed, {n_live} live-encoded")
-        else:
-            sep = tokenizer.sep_token or " "
-            paper_texts = [p.title + sep + (p.abstract if p.abstract else "") for p in papers]
-            p_vecs = _encode_batch(paper_texts)
-            norms = np.linalg.norm(p_vecs, axis=1, keepdims=True)
-            norms = np.where(norms == 0, 1.0, norms)
-            p_vecs = p_vecs / norms
-            all_sims = p_vecs @ q_vec
-            scored = []
-            for p, sim in zip(papers, all_sims):
-                p.semantic_relevance = float(sim)
-                scored.append((float(sim), p))
-
-        scored.sort(key=lambda x: x[0], reverse=True)
-        k = min(n2, len(scored))
-        return [p for _, p in scored[:k]]
-    except Exception as e:
-        print(f"[SPECTER2] rerank inference error: {e} — caller will use MiniLM fallback.")
-        return []
-
-
-def minilm_vector_rerank(papers: List[Paper], query_brief: str, n2: int = 300) -> List[Paper]:
-    """Stage 2 MiniLM fallback — runtime-embeds papers + query when SPECTER2 is unavailable."""
-    if not papers:
-        return []
-    texts = [p.title + "\n\n" + p.abstract for p in papers]
-    paper_vecs = embed_texts_local(texts)
-    q_vec = embed_texts_local([query_brief])[0]
-    scored = []
-    for p, vec in zip(papers, paper_vecs):
-        sim = cosine_similarity(q_vec, vec)
-        p.semantic_relevance = sim
-        scored.append((sim, p))
-    scored.sort(key=lambda x: x[0], reverse=True)
-    k = min(n2, len(scored))
-    return [p for _, p in scored[:k]]
+# Stage 2 used to be a second model inference pass here (SPECTER2 live-encode,
+# or MiniLM as a fallback) re-deriving a similarity score the vector arm's ANN
+# search had already computed. D9 replaced it: _lancedb_hybrid_stage1 now
+# captures each vector-arm row's `_distance` directly, and _stage2_select_and_cut
+# below turns that (plus FTS rank for rows with no dense score, D10) into the
+# final ~200-candidate cut with zero further model calls -- deleted rather
+# than capped, since nothing calls into a live-encode path anymore.
 
 
 STAGE1_MIN_CANDIDATES = 50
+
+# Fixed per-arm retrieval depth (D8) -- replaces the old adaptive_k formula
+# (7% of a 20k pool, which re-based against the full 385k corpus would always
+# clamp to its own ceiling anyway) and the separate top_k cut. RRF assigns a
+# document absent from an arm rank n+1; at search_k=6000 a hit found only at
+# rank 6000 scored indistinguishably from never being found at all, so depth
+# past roughly this range bought nothing the fusion could express. Tune from
+# 2.9's logged bm25_rank/faiss_rank survival data, not by re-guessing.
+STAGE1_SEARCH_K = 2000
+
+# Base seats reserved in the Stage 2 cut for FTS-only rows regardless of dense
+# score (D11) -- SPECTER2 encodes topical neighbourhood, not lexical identity,
+# so a brief naming an exact model/dataset/author is exactly where the FTS arm
+# carries the signal and the dense arm may not. Tune from 2.9's retrieval_source
+# survival-rate data. Scaled per-request by intent -- see _intent_scaled_quota.
+STAGE2_FTS_QUOTA = 50
+
+# Bounds on _intent_scaled_quota's output, as a *ratio of whatever base_quota
+# it's given* -- not an absolute row count. Absolute bounds would silently
+# override a caller-supplied small base_quota (e.g. a test using quota=1 for
+# readability); a ratio preserves "clamp relative to what was configured" at
+# any base value. At the production default (50) this is 20..100, same as
+# the original intent.
+STAGE2_FTS_QUOTA_MIN_RATIO = 0.4  # never let the exact-match protection disappear
+STAGE2_FTS_QUOTA_MAX_RATIO = 2.0  # never let it swallow the dense-scored majority
+
+STAGE2_N = 200  # final Stage 2 cut size, feeding into Stage 3's CrossEncoder
 
 
 def _join_where(*parts: Optional[str]) -> Optional[str]:
@@ -884,121 +1045,201 @@ def _join_where(*parts: Optional[str]) -> Optional[str]:
     return " AND ".join(f"({p})" for p in kept) if kept else None
 
 
+def _not_terms_where(terms: List[str]) -> Optional[str]:
+    """
+    NOT-LIKE clause excluding each term from title or abstract (2.5) -- was a
+    post-hoc filter over hydrated Paper.title/.abstract text after Stage 1;
+    that text doesn't exist until hydration now (2.4), and pushing it into the
+    query is strictly better anyway (excluded rows never cost a search_k slot
+    or a hydration fetch). Never relaxed -- an explicit exclusion is kept even
+    when other filters drop, same principle as the UI date window.
+    """
+    from data_pipeline.schema import _escape_sql
+    clauses = []
+    for t in terms:
+        t = _escape_sql(t.strip())
+        if t:
+            clauses.append(f"(title NOT LIKE '%{t}%' AND abstract NOT LIKE '%{t}%')")
+    return " AND ".join(clauses) if clauses else None
+
+
 def _lancedb_hybrid_stage1(
     table,
-    papers: List[Paper],
     fts_query: str,
     q_vec: Optional[np.ndarray],
-    top_k: int = 400,
+    search_k: int = STAGE1_SEARCH_K,
     extra_where: Optional[str] = None,
-    w_fts: float = 1.0,
-    w_vec: float = 1.0,
 ) -> tuple:
     """
-    LanceDB FTS + vector search with manual RRF.
-    Returns (stage1_papers, paper_vectors). paper_vectors: {arxiv_id: list[float]}.
-    Search scoped globally then intersected with the `papers` pool (already date-filtered).
+    LanceDB FTS + vector search, id-only (F1/2.2/2.4) -- no pre-fetched pool to
+    intersect against; `extra_where` (date window + quality modifier + QIL hard
+    filters + not_terms, built by the caller) is the *only* filter, applied
+    directly to both arms so nominal depth equals effective depth.
 
-    `w_fts`/`w_vec` scale each RRF arm — QIL's intent-derived weights
-    (`StructuredQuery.rrf_weight_bm25`/`.rrf_weight_faiss`, B4/Gap 9). 1.0/1.0 is
-    the neutral default, i.e. the plain RRF this used before intent was wired.
-
-    `extra_where` is AND-ed with the pool's own date bounds and applied to both
-    arms (the vector arm prefilters, so it narrows ANN candidates rather than
-    trimming afterwards). The caller composes it from the quality modifier and
-    QIL's hard filters — see `_stage1_where_parts`.
+    Returns (fts_ranks, vec_ranks, vec_distances):
+      fts_ranks / vec_ranks: {arxiv_id: 1-based rank in that arm}
+      vec_distances: {arxiv_id: _distance} for vector-arm rows only -- the
+        index is cosine (build_index.py's IvfHnswSq) and stored vectors are
+        L2-normalised, so 1 - distance is Stage 2's dense score directly (D9),
+        no re-encoding needed. `vector` is dropped from both arms' projection
+        (2.6) -- confirmed excludable on this LanceDB version (Phase 0, 0.2).
     """
-    if not papers:
-        return [], {}
-
-    paper_ids = {p.arxiv_id for p in papers}
-    paper_dict = {p.arxiv_id: p for p in papers}
     fts_ranks: Dict[str, int] = {}
     vec_ranks: Dict[str, int] = {}
-    paper_vectors: Dict[str, list] = {}
-
-    search_k = min(top_k * 5, 6000)
-
-    pool_date_where: Optional[str] = None
-    if papers:
-        dates = [p.submitted_date.strftime("%Y-%m-%d") for p in papers if p.submitted_date]
-        if dates:
-            min_date, max_date = min(dates), max(dates)
-            pool_date_where = f"submitted_date >= '{min_date}' AND submitted_date <= '{max_date}T23:59:59'"
-
-    scope_where_parts = [p for p in (pool_date_where, extra_where) if p]
-    scope_where = " AND ".join(f"({p})" for p in scope_where_parts) if scope_where_parts else None
+    vec_distances: Dict[str, float] = {}
 
     try:
-        fts_q = (
-            table.search(fts_query, query_type="fts")
-            .select(["arxiv_id", "has_embedding", "vector"])
-            .limit(search_k)
-        )
-        if scope_where:
-            fts_q = fts_q.where(scope_where)
-        fts_rows = fts_q.to_list()
-        rank = 1
-        for row in fts_rows:
+        fts_q = table.search(fts_query, query_type="fts").select(["arxiv_id"]).limit(search_k)
+        if extra_where:
+            fts_q = fts_q.where(extra_where)
+        for rank, row in enumerate(fts_q.to_list(), start=1):
             aid = row.get("arxiv_id")
-            if aid and aid in paper_ids and aid not in fts_ranks:
+            if aid and aid not in fts_ranks:
                 fts_ranks[aid] = rank
-                if row.get("has_embedding") and row.get("vector") is not None:
-                    paper_vectors[aid] = row["vector"]
-                rank += 1
     except Exception as exc:
         logging.warning("[Stage1/FTS] LanceDB FTS failed: %s", exc)
 
     if q_vec is not None:
         try:
             vec_where = "has_embedding = true"
-            if scope_where:
-                vec_where = f"has_embedding = true AND ({scope_where})"
+            if extra_where:
+                vec_where = f"has_embedding = true AND ({extra_where})"
             vec_rows = (
                 table.search(q_vec.tolist(), query_type="vector")
                 .where(vec_where, prefilter=True)
-                .select(["arxiv_id", "vector"])
+                .select(["arxiv_id"])
                 .limit(search_k)
                 .to_list()
             )
-            rank = 1
-            for row in vec_rows:
+            for rank, row in enumerate(vec_rows, start=1):
                 aid = row.get("arxiv_id")
-                if aid and aid in paper_ids and aid not in vec_ranks:
+                if aid and aid not in vec_ranks:
                     vec_ranks[aid] = rank
-                    if aid not in paper_vectors and row.get("vector") is not None:
-                        paper_vectors[aid] = row["vector"]
-                    rank += 1
+                    dist = row.get("_distance")
+                    if dist is not None:
+                        vec_distances[aid] = float(dist)
         except Exception as exc:
             logging.warning("[Stage1/Vec] LanceDB vector search failed: %s", exc)
 
-    union_ids = set(fts_ranks.keys()) | set(vec_ranks.keys())
+    return fts_ranks, vec_ranks, vec_distances
+
+
+def _rrf_score(
+    aid: str, fts_ranks: Dict[str, int], vec_ranks: Dict[str, int],
+    w_fts: float = 1.0, w_vec: float = 1.0,
+) -> float:
+    """
+    Standard RRF: 1/(RRF_K + rank), rank = n+1 (one past the worst observed
+    rank in that arm) when the arm never found this id at all.
+
+    NOTE on w_fts/w_vec post-redesign: these still bias order *within* a
+    retrieval-source-homogeneous group (e.g. two FTS-only candidates), but no
+    longer arbitrate a dense-scored candidate against an FTS-only one --
+    _stage2_select_and_cut sorts those on different, unrelated keys
+    (semantic_relevance vs this function), and for any two same-source
+    candidates a positive weight preserves their existing rank order rather
+    than reordering them. QIL's intent-derived weighting (Gap 9/R4) still
+    reaches the final ranking, just via a different mechanism now:
+    _intent_scaled_quota uses these same weights to size how many seats the
+    FTS-only bucket gets, not to reorder within it (user decision, 2026-08-15).
+    """
     n_fts, n_vec = len(fts_ranks), len(vec_ranks)
+    return (
+        w_fts / (RRF_K + fts_ranks.get(aid, n_fts + 1))
+        + w_vec / (RRF_K + vec_ranks.get(aid, n_vec + 1))
+    )
 
-    scored: List[tuple] = []
+
+def _intent_scaled_quota(
+    base_quota: int, w_fts: float, w_vec: float,
+    min_ratio: float = STAGE2_FTS_QUOTA_MIN_RATIO, max_ratio: float = STAGE2_FTS_QUOTA_MAX_RATIO,
+) -> int:
+    """
+    Scale the FTS-only quota by QIL's intent-derived weight balance (user
+    decision, 2026-08-15) -- w_fts/w_vec can't bias individual scores anymore
+    (proven inert: dense rows sort by semantic_relevance alone, and within the
+    FTS-only bucket any positive weight preserves rank order regardless of its
+    value, see _rrf_score's docstring), so intent now decides *how many* seats
+    are reserved instead of *which* row wins a seat.
+
+    share = w_fts / (w_fts + w_vec) -- what fraction of the combined arm
+    weight is FTS's. share=0.5 (equal weights, e.g. "general"/"survey" intent)
+    reproduces base_quota exactly. A "foundational"/"specific" brief (wants
+    precise term matches, w_fts=1.4/1.3) gets a bigger quota; a "novelty"
+    brief (wants topical breadth, w_fts=0.8) gets a smaller one. Deliberately
+    a share of combined weight, not a raw w_fts/w_vec ratio -- a ratio is
+    unbounded and asymmetric (doubling w_fts and halving w_vec don't move it
+    by the same amount), where share is naturally bounded in (0, 1) and
+    symmetric under swapping which arm is favoured.
+
+    Clamped to a *ratio of base_quota* (min_ratio/max_ratio), not an absolute
+    row count -- an absolute clamp would silently override a small
+    caller-supplied base_quota instead of scaling it. At the production
+    default (base_quota=50, ratios 0.4/2.0) that's 20..100; today's fixed
+    intent weights (0.8-1.4) never actually reach either bound, so the clamp
+    is a safety margin against a future weight-table change, not a day-one
+    behavior.
+    """
+    total = w_fts + w_vec
+    share = w_fts / total if total > 0 else 0.5
+    scaled = round(2 * base_quota * share)
+    return max(round(base_quota * min_ratio), min(round(base_quota * max_ratio), scaled))
+
+
+def _stage2_select_and_cut(
+    fts_ranks: Dict[str, int],
+    vec_ranks: Dict[str, int],
+    vec_distances: Dict[str, float],
+    n2: int = STAGE2_N,
+    quota: int = STAGE2_FTS_QUOTA,
+    w_fts: float = 1.0,
+    w_vec: float = 1.0,
+) -> List[_Stage1Hit]:
+    """
+    Stage 2, redesigned (2.6/2.7/D9/D10): no model inference for the common
+    case. Vector-arm rows already have a dense score (1 - _distance) from
+    Stage 1; FTS-only rows get no dense score at all and are ranked by RRF
+    instead of a placeholder value (a floor score would just sort them last,
+    quietly deleting exact-token matches SPECTER2 can't represent).
+
+    Two-part cut: up to (n2 - quota) dense-scored rows by score, plus FTS-only
+    rows by RRF rank filling whatever room remains -- at least `quota` seats
+    when dense supply is plentiful, more when it's short (short dense supply
+    naturally backfills from fts_only; the reverse isn't special-cased, a
+    shorter-than-n2 result when fts_only itself is thin is fine, same as every
+    other "fewer than N candidates" case downstream).
+
+    `quota` is a base value, scaled by w_fts/w_vec (_intent_scaled_quota) --
+    at the default 1.0/1.0 this reproduces `quota` unchanged.
+    """
+    quota = _intent_scaled_quota(quota, w_fts, w_vec)
+    union_ids = set(fts_ranks) | set(vec_ranks)
+
+    dense: List[_Stage1Hit] = []
+    fts_only: List[_Stage1Hit] = []
     for aid in union_ids:
-        rrf = (
-            w_fts / (RRF_K + fts_ranks.get(aid, n_fts + 1))
-            + w_vec / (RRF_K + vec_ranks.get(aid, n_vec + 1))
+        source = (
+            "both" if aid in fts_ranks and aid in vec_ranks
+            else "bm25_only" if aid in fts_ranks
+            else "faiss_only"
         )
-        scored.append((rrf, aid))
-    scored.sort(reverse=True)
+        dist = vec_distances.get(aid)
+        hit = _Stage1Hit(
+            arxiv_id=aid,
+            bm25_rank=fts_ranks.get(aid),
+            faiss_rank=vec_ranks.get(aid),
+            rrf_score=_rrf_score(aid, fts_ranks, vec_ranks, w_fts, w_vec),
+            retrieval_source=source,
+            semantic_relevance=(1.0 - dist) if dist is not None else None,
+        )
+        (dense if hit.semantic_relevance is not None else fts_only).append(hit)
 
-    result_papers: List[Paper] = []
-    for rrf_score, aid in scored[:top_k]:
-        p = paper_dict.get(aid)
-        if p:
-            p.bm25_rank = fts_ranks.get(aid)
-            p.faiss_rank = vec_ranks.get(aid)
-            p.rrf_score = rrf_score
-            p.retrieval_source = (
-                "both" if aid in fts_ranks and aid in vec_ranks
-                else "bm25_only" if aid in fts_ranks
-                else "faiss_only"
-            )
-            result_papers.append(p)
+    dense.sort(key=lambda h: h.semantic_relevance, reverse=True)
+    fts_only.sort(key=lambda h: h.rrf_score, reverse=True)
 
-    return result_papers, paper_vectors
+    dense_taken = dense[: max(0, n2 - quota)]
+    fts_taken = fts_only[: n2 - len(dense_taken)]
+    return dense_taken + fts_taken
 
 
 @lru_cache(maxsize=1)
@@ -1062,8 +1303,10 @@ def _default_emit(msg: str, level: str = "write") -> None:
 
 
 def select_embedding_candidates(
-    papers: List[Paper],
     query_brief: str,
+    start_date: date,
+    end_date: date,
+    not_text: str = "",
     llm_config: Optional[LLMConfig] = None,
     max_candidates: int = 150,
     emit: Callable[[str, str], None] = _default_emit,
@@ -1072,10 +1315,12 @@ def select_embedding_candidates(
     """
     4-stage hybrid search pipeline:
       Stage 0 — QIL decomposes brief -> semantic_query, bm25_keywords, intent
-      Stage 1 — LanceDB full-text + vector search -> RRF -> adaptive top-K
-      Stage 2 — SPECTER2 vector rerank -> top-400 (MiniLM fallback)
+      Stage 1 — LanceDB full-text + vector search, id-only, scoped directly by
+                start_date/end_date + quality/QIL/not_terms filters (F1) —
+                no pre-fetched pool
+      Stage 2 — dense score (1 - _distance) + RRF-quota cut to ~200, no model
+                inference (D9/D10) -> hydrate exactly those ids (2.4)
       Stage 3 — CrossEncoder precision rerank -> top-150
-    Graceful degradation: full-text-only, vector-only, or full-pool fallback.
 
     `emit(msg, level)` defaults to a logging-based no-op UI; pass a callback
     (or app.py's `_st_emit`) to route progress messages elsewhere. `qil_cache`
@@ -1083,12 +1328,10 @@ def select_embedding_candidates(
     cross-call caching (this is the exact seam introduced for the 2026-07-16
     architecture deepening — see tests/test_select_embedding_candidates.py).
     """
-    if not papers:
-        return []
     if qil_cache is None:
         qil_cache = {}
 
-    emit(f"Starting 3-stage hybrid search from {len(papers)} LanceDB candidates...")
+    emit(f"Starting hybrid search over {start_date.isoformat()}..{end_date.isoformat()}...")
 
     # ─── Stage 0: Query Intelligence Layer ────────────────────────────────
     sq = None
@@ -1130,10 +1373,8 @@ def select_embedding_candidates(
     bm25_query = sq.bm25_query_string if sq and sq.bm25_keywords else None
     semantic_query = sq.semantic_query if sq and sq.semantic_query else None
 
-    # ─── Stage 1: LanceDB FTS + vector search → manual RRF ───────────────
-    adaptive_k = min(int(len(papers) * 0.07), 1200)
-    adaptive_k = max(adaptive_k, 50)
-    emit(f"⏱ Stage 1: LanceDB FTS + vector → RRF merge (adaptive_k={adaptive_k})...")
+    # ─── Stage 1: LanceDB FTS + vector search, id-only ────────────────────
+    emit(f"⏱ Stage 1: LanceDB FTS + vector search (search_k={STAGE1_SEARCH_K}/arm)...")
 
     q_vec_stage1: Optional[np.ndarray] = None
     try:
@@ -1141,9 +1382,8 @@ def select_embedding_candidates(
         specter2_model_s1, specter2_tok_s1 = get_specter2_model()
         if specter2_model_s1 is not None and specter2_tok_s1 is not None:
             # get_specter2_model() is a process-wide @lru_cache singleton — reassert
-            # the active adapter before every forward pass here too, mirroring
-            # specter2_vector_rerank's own reassert (B-16: adapter state on this
-            # shared model has been observed reset between load and use).
+            # the active adapter before every forward pass here too (B-16: adapter
+            # state on this shared model has been observed reset between load and use).
             try:
                 specter2_model_s1.set_active_adapters("specter2_adhoc_query")
             except Exception as _adapter_err:
@@ -1164,14 +1404,17 @@ def select_embedding_candidates(
 
     fts_query_str = bm25_query if bm25_query else query_brief
     lancedb_table = get_lancedb_table()
-    paper_vectors: Dict[str, list] = {}
 
-    quality_where = QUALITY_LANCEDB_FILTERS.get(sq.quality_modifier) if sq else None
+    ui_date_where = (
+        f"submitted_date >= '{start_date.isoformat()}' AND "
+        f"submitted_date <= '{end_date.isoformat()}T23:59:59'"
+    )
+    quality_where = resolve_quality_lancedb_filter(sq.quality_modifier) if sq else None
     if quality_where:
         emit(f"⏱ Stage 1: quality filter active — `{quality_where}`")
 
     # R6/R7: brief-sourced filters. Kept separate from quality_where because they
-    # relax in a defined order when the pool starves — see the attempt ladder below.
+    # relax in a defined order when candidates starve — see the attempt ladder below.
     date_where = sq.hard_filters.to_lancedb_filter() if sq else None
     entity_where = sq.hard_filters.to_entity_filter() if sq else None
     if date_where:
@@ -1179,111 +1422,88 @@ def select_embedding_candidates(
     if entity_where:
         emit(f"⏱ Stage 1: author/venue filter from brief — `{entity_where}`")
 
-    # Gap 9 / R4: intent finally reaches retrieval. These two properties existed on
-    # StructuredQuery since QIL was written but had no call site — every intent
-    # scored identically until now.
+    # 2.5: QIL's brief-extracted exclusions and the UI's own "exclude" box,
+    # combined into one clause. Never relaxed below -- an explicit exclusion
+    # stays honoured even when other filters drop, same as the UI date window.
+    excl_terms = list(sq.hard_filters.not_terms) if sq else []
+    excl_terms += parse_not_terms(not_text)
+    not_where = _not_terms_where(excl_terms)
+    if not_where:
+        emit(f"🚫 Stage 1: excluding `{', '.join(excl_terms)}`")
+
+    # Gap 9 / R4: intent-derived RRF weights (unchanged from before -- still
+    # apply in _stage2_select_and_cut now, not here).
     w_fts = sq.rrf_weight_bm25 if sq else 1.0
     w_vec = sq.rrf_weight_faiss if sq else 1.0
     if sq and (w_fts != 1.0 or w_vec != 1.0):
         emit(f"⏱ Stage 1: intent `{sq.intent}` → RRF weights FTS×{w_fts} · vector×{w_vec}")
 
+    fts_ranks: Dict[str, int] = {}
+    vec_ranks: Dict[str, int] = {}
+    vec_distances: Dict[str, float] = {}
+
     if lancedb_table is not None:
-        # Relax ladder, narrowest first. Widening top_k comes before dropping any
-        # filter (a wider search still honours what the user asked for). Entity
-        # filters relax before dates: `authors` is a JSON-encoded column, so a
-        # common surname over-matches, whereas a stated year is rarely accidental.
-        # The UI date window lives in `pool_date_where` and is never dropped here.
-        # Reuses _lancedb_hybrid_stage1's own search_k cap (min(top_k*5, 6000));
-        # top_k=1200 pushes it to the max, so these are wider single queries,
-        # not a new query mechanism.
+        # Relax ladder, narrowest first -- drops filters, never widens search_k
+        # (fixed depth, D8; a correctness bug used to make "wider" the only
+        # working lever, that bug is gone). Entity filters relax before QIL's
+        # date window: `authors` is a JSON-encoded column, so a common surname
+        # over-matches, whereas a stated year is rarely accidental. The UI date
+        # window and exclusions are never dropped.
         attempts: List[tuple] = [
-            (None, adaptive_k, (quality_where, date_where, entity_where)),
-            ("a wider search", 1200, (quality_where, date_where, entity_where)),
+            (None, (quality_where, date_where, entity_where, not_where)),
         ]
         if entity_where:
-            attempts.append(
-                ("the author/venue filter dropped", 1200, (quality_where, date_where))
-            )
+            attempts.append(("the author/venue filter dropped", (quality_where, date_where, not_where)))
         if date_where:
-            attempts.append(
-                ("the brief's date window dropped, UI window kept", 1200, (quality_where,))
-            )
+            attempts.append(("the brief's date window dropped, UI window kept", (quality_where, not_where)))
 
-        stage1_papers: List[Paper] = []
-        for relax_label, attempt_k, where_parts in attempts:
+        n_candidates = 0
+        for relax_label, where_parts in attempts:
             if relax_label:
                 emit(
-                    f"Stage 1 returned {len(stage1_papers)} candidates "
+                    f"Stage 1 returned {n_candidates} candidates "
                     f"(below {STAGE1_MIN_CANDIDATES} threshold) — retrying with {relax_label}.",
                     "info",
                 )
-            stage1_papers, paper_vectors = _lancedb_hybrid_stage1(
-                lancedb_table, papers, fts_query_str, q_vec_stage1, top_k=attempt_k,
-                extra_where=_join_where(*where_parts), w_fts=w_fts, w_vec=w_vec,
+            extra_where = _join_where(ui_date_where, *where_parts)
+            fts_ranks, vec_ranks, vec_distances = _lancedb_hybrid_stage1(
+                lancedb_table, fts_query_str, q_vec_stage1, extra_where=extra_where,
             )
-            if len(stage1_papers) >= STAGE1_MIN_CANDIDATES:
+            n_candidates = len(set(fts_ranks) | set(vec_ranks))
+            if n_candidates >= STAGE1_MIN_CANDIDATES:
                 break
 
-        if len(stage1_papers) >= STAGE1_MIN_CANDIDATES:
-            n_both = sum(1 for p in stage1_papers if p.retrieval_source == "both")
-            n_fts_only = sum(1 for p in stage1_papers if p.retrieval_source == "bm25_only")
-            n_vec_only = sum(1 for p in stage1_papers if p.retrieval_source == "faiss_only")
-            emit(
-                f"✅ RRF Stage 1: {len(stage1_papers)} candidates — "
-                f"🔵 {n_both} both · 🟠 {n_fts_only} FTS-only · 🟣 {n_vec_only} vector-only"
-            )
-        else:
-            emit(
-                f"Stage 1 still only {len(stage1_papers)} candidates after relaxing "
-                "— using full pool as fallback.",
-                "info",
-            )
-            stage1_papers = papers
-            paper_vectors = {}
-    else:
-        emit("⚠️ LanceDB unavailable — using full pool as Stage 1 fallback.", "warning")
-        stage1_papers = papers
-
-    # ─── P-10: QIL not_terms filter — applied once after Stage 1 ──────────
-    qil_not_terms = (sq.hard_filters.not_terms if sq else [])
-    if qil_not_terms:
-        before_not = len(stage1_papers)
-        stage1_papers = [
-            p for p in stage1_papers
-            if not any(t in (p.title + " " + (p.abstract or "")).lower() for t in qil_not_terms)
-        ]
-        removed_not = before_not - len(stage1_papers)
-        if removed_not:
-            emit(f"🚫 QIL not_terms filter removed {removed_not} papers from Stage 1 pool.")
-
-    # ─── Stage 2: SPECTER2 adhoc_query → MiniLM fallback ─────────────────
-    stage2_query = semantic_query if semantic_query else query_brief
-    have_stage1_vecs = bool(paper_vectors)
-    emit(
-        f"⏱ Stage 2: SPECTER2 semantic reranking "
-        f"({'LanceDB vector fast-path' if have_stage1_vecs else 'live-encode'})..."
-    )
-    stage2_papers = specter2_vector_rerank(stage1_papers, stage2_query, n2=200, paper_vectors=paper_vectors)
-    if stage2_papers:
-        emit(f"✅ SPECTER2 Stage 2: {len(stage2_papers)} candidates selected (scientific asymmetric retrieval).")
-    else:
+        n_both = sum(1 for aid in fts_ranks if aid in vec_ranks)
+        n_fts_only = len(fts_ranks) - n_both
+        n_vec_only = len(vec_ranks) - n_both
         emit(
-            "⚠️ SPECTER2 unavailable — falling back to MiniLM for Stage 2. "
-            "Retrieval quality may be reduced. Check that `allenai/specter2` is installed.",
-            "warning",
+            f"✅ RRF Stage 1: {n_candidates} candidates — "
+            f"🔵 {n_both} both · 🟠 {n_fts_only} FTS-only · 🟣 {n_vec_only} vector-only"
         )
-        stage2_papers = minilm_vector_rerank(stage1_papers, stage2_query, n2=200)
-        emit(f"✅ MiniLM Stage 2 fallback: {len(stage2_papers)} candidates selected.")
+    else:
+        emit("⚠️ LanceDB unavailable — no candidates for this search.", "warning")
+
+    # ─── Stage 2: dense score (1 - _distance) + RRF-quota cut ─────────────
+    # No model inference here (D9/D10) -- vector-arm rows already have a
+    # score from Stage 1, FTS-only rows are admitted on RRF rank under a fixed
+    # quota so SPECTER2's topical-neighbourhood bias against exact-token
+    # matches (model/dataset/author names) can't silently drop them (D11).
+    stage1_hits = _stage2_select_and_cut(fts_ranks, vec_ranks, vec_distances, w_fts=w_fts, w_vec=w_vec)
+    n_dense = sum(1 for h in stage1_hits if h.semantic_relevance is not None)
+    emit(f"⏱ Stage 2: {n_dense} by dense score, {len(stage1_hits) - n_dense} by RRF quota...")
+
+    stage2_papers = hydrate_papers(stage1_hits)
+    emit(f"✅ Stage 2: {len(stage2_papers)} candidates hydrated for precision reranking.")
 
     # ─── Stage 3: CrossEncoder Precision Rerank ───────────────────────
-    stage3_query = semantic_query if semantic_query else query_brief
+    stage3_query = semantic_query if semantic_query and semantic_query.strip() else query_brief
     emit("⏱ Stage 3: Cross-Encoder precision reranking...")
     stage3_papers = cross_encoder_rerank(stage2_papers, stage3_query, n3=max_candidates)
     emit(f"✅ Cross-Encoder selected {len(stage3_papers)} final candidates.")
 
     # ─── Stage 4: Abstract Highlights Extraction ──────────────────────
     emit("⏱ Stage 4: Extracting sentence-level abstract highlights...")
-    stage3_papers = extract_abstract_highlights(stage3_papers, stage2_query)
+    stage3_papers = extract_abstract_highlights(stage3_papers, stage3_query)
 
     # ─── Stage 5: Artifact signal detection (Task 38) ─────────────────
     stage3_papers = enrich_paper_signals(stage3_papers)
@@ -1407,15 +1627,26 @@ def scibert_classify_papers(papers: List[Paper]) -> List[Paper]:
 
 
 def heuristic_classify_papers_free(candidates: List[Paper]) -> List[Paper]:
+    """CrossEncoder-unavailable fallback. `or 0.0` on p.semantic_relevance would
+    sink every FTS-only candidate (D10: no dense score, legitimately None, not
+    a missing value) to the very bottom of this ranking regardless of how well
+    it actually matched -- the exact pathology 2.7 exists to avoid. Use the
+    known-score median as a neutral stand-in instead of a punishing zero."""
     if not candidates:
         return candidates
-    ranked = sorted(candidates, key=lambda p: p.semantic_relevance or 0.0, reverse=True)
+    known_scores = [p.semantic_relevance for p in candidates if p.semantic_relevance is not None]
+    neutral = statistics.median(known_scores) if known_scores else 0.0
+
+    def _score(p: Paper) -> float:
+        return p.semantic_relevance if p.semantic_relevance is not None else neutral
+
+    ranked = sorted(candidates, key=_score, reverse=True)
     n = len(ranked)
     if n == 0:
         return ranked
     top_k = max(1, min(n, max(10, int(0.3 * n))))
     for idx, p in enumerate(ranked):
-        p.llm_relevance_score = p.semantic_relevance or 0.0
+        p.llm_relevance_score = _score(p)
         p.relevance_basis = "embedding"
         p.focus_label = "primary" if idx < top_k else "secondary"
         if p.semantic_reason is None:
@@ -1427,81 +1658,204 @@ def heuristic_classify_papers_free(candidates: List[Paper]) -> List[Paper]:
 # MONEYBALL Impact Scoring
 # =========================
 
-# _get_s2_session() is a process-wide singleton (@lru_cache), so its pool has to
-# cover every concurrent SEARCH REQUEST at once, not just one request's own
-# S2_MAX_CONCURRENCY workers -- sizing it to S2_MAX_CONCURRENCY alone (as this
-# originally did) undersizes it the moment two searches overlap, which urllib3
-# surfaces as "Connection pool is full, discarding connection" (observed live
-# 2026-07-26 while testing two overlapping requests). Not a functional bug --
-# urllib3 just falls back to an unpooled connection -- but it pays a fresh
-# TCP+TLS handshake each time instead of reusing one. Sized for a handful of
-# concurrent searches rather than S2_MAX_CONCURRENCY workers from just one.
-_S2_POOL_SIZE = max(S2_MAX_CONCURRENCY * 5, 10)
+# ---- Cohort percentile scoring (Phase 4, moneyball-cross-domain-design.md) ----
+#
+# h_fame/h_paper replace the old max()+log+cap formula with a percentile of the
+# paper's raw signal *within its peer cohort* (M1). Computing a true percentile
+# live per search would mean pulling large slices of a 390k-row corpus into
+# Python on every request -- instead, data_pipeline/compute_cohort_stats.py
+# precomputes a value->count histogram per cohort (periodic batch job, same
+# cadence pattern as Phase 3's refresh passes) and writes it to a tiny LanceDB
+# table (a few dozen rows). These bucket-boundary functions are shared verbatim
+# between that batch job and this read-time scoring code -- they must never
+# drift, or a paper's bucket key at write time and read time could disagree.
+
+AUTHOR_COUNT_BUCKETS = [
+    (1, 1, "1"), (2, 3, "2-3"), (4, 6, "4-6"), (7, 15, "7-15"), (16, 50, "16-50"), (51, None, "50+"),
+]
+AGE_BUCKET_WEEKS = [
+    (0, 2, "0-2"), (2, 4, "2-4"), (4, 8, "4-8"), (8, 13, "8-13"),
+    (13, 26, "13-26"), (26, 52, "26-52"), (52, 78, "52-78"), (78, 104, "78-104"),
+]
+MIN_COHORT_SIZE = 300  # design doc 3.1 -- backoff (specific bucket -> field -> global) until a cohort reaches this
+FAME_DECAY_DAYS = 60.0  # M5 -- fame weight linearly decays to zero by day 60, applied to whatever base weight_fame is
+# design doc 3.2, provisional (2026-08-13): task 0.5 measured frac_zero at 0.90-1.0 across every
+# CS age bucket to 78 weeks -- at the literature-inspired 0.70 the gate fired on every cohort and
+# h_paper could never engage. Re-measure and reset once Phase 3's refresh keeps citation_count
+# moving post-ingest; this number should not survive that milestone unexamined.
+PAPER_SIGNAL_FRAC_ZERO_GATE = 0.97
+
+
+def author_count_bucket(n: int) -> str:
+    n = n if n and n > 0 else 1  # every real paper has >=1 author; a stray 0 falls back to the smallest bucket
+    for lo, hi, label in AUTHOR_COUNT_BUCKETS:
+        if n >= lo and (hi is None or n <= hi):
+            return label
+    return AUTHOR_COUNT_BUCKETS[-1][2]
+
+
+def age_bucket_label(age_days: float) -> str:
+    weeks = max(age_days, 0) / 7.0
+    for lo, hi, label in AGE_BUCKET_WEEKS:
+        if lo <= weeks < hi:
+            return label
+    return AGE_BUCKET_WEEKS[-1][2]  # beyond 104 weeks (the 2-year retention cutoff) -- clamp to oldest bucket
+
+
+def classify_field_group(fields_of_study_json: Optional[str]) -> str:
+    """
+    Coarse field grouping for cohort keys. Every paper in the corpus today is
+    CS (arXiv scout + S2 sweep both target cs.* categories), so this always
+    returns "cs" in practice -- a real function, not a hardcoded constant, so
+    Phase 6's actual arXiv-category -> group mapping (with the stat.ML->cs and
+    cs-cross-list overrides the design doc specifies) can replace this body
+    without any percentile/cohort-key logic downstream needing to change.
+    """
+    return "cs"
+
+
+def _midrank_percentile(value: int, histogram: List[List[int]], n: int) -> float:
+    """
+    Exact midrank percentile (design doc 3.1): count_less + count_equal/2,
+    over n. Every value tied with `value` gets the identical result -- the
+    property that stops a heavily-zero cohort from spuriously ordering its
+    zero-citation papers against each other. histogram is [[value, count], ...]
+    sorted ascending by value.
+    """
+    if n <= 0 or not histogram:
+        return 50.0
+    values = [h[0] for h in histogram]
+    idx = bisect.bisect_left(values, value)
+    count_less = sum(h[1] for h in histogram[:idx])
+    count_equal = histogram[idx][1] if idx < len(histogram) and histogram[idx][0] == value else 0
+    return (count_less + count_equal / 2) / n * 100
+
+
+def _cohort_frac_zero(histogram: List[List[int]], n: int) -> float:
+    """Fraction of a cohort at value 0 -- drives impact()'s absence gate (design doc 3.2)."""
+    if n <= 0 or not histogram:
+        return 1.0
+    return (histogram[0][1] / n) if histogram[0][0] == 0 else 0.0
 
 
 @lru_cache(maxsize=1)
-def _get_s2_session() -> requests.Session:
-    """Shared session for concurrent S2 calls (T-68); see _S2_POOL_SIZE for why
-    its pool is sized larger than any single request's own worker count."""
-    session = requests.Session()
-    adapter = HTTPAdapter(pool_maxsize=_S2_POOL_SIZE, pool_connections=_S2_POOL_SIZE)
-    session.mount("https://", adapter)
-    return session
+def _cohort_stats_table():
+    """Cached table handle, same pattern as _get_lancedb_table_cached -- opened
+    once per process, not once per search."""
+    from data_pipeline.schema import connect_lancedb, get_or_create_cohort_stats_table
+    db = connect_lancedb(os.getenv("CORPUS_DATA_DIR") or None)
+    return get_or_create_cohort_stats_table(db)
 
 
-def get_s2_citation_stats(paper: Paper, api_key: Optional[str] = None) -> int:
-    """Return max author citation count from Semantic Scholar; 0 if unavailable."""
-    headers = {"x-api-key": api_key} if api_key else {}
-    max_retries = 2
-    session = _get_s2_session()
+@lru_cache(maxsize=1)
+def load_cohort_stats() -> Dict[str, dict]:
+    """
+    Loads the whole cohort_stats table into memory once per process (it's a
+    few dozen rows -- see compute_cohort_stats.py). Returns {cohort_key: {"n":
+    int, "histogram": [[value, count], ...]}}. Empty dict if the table doesn't
+    exist yet or the batch job hasn't run (callers must treat that as "no
+    cohort data available" and fall back to absence, not crash).
+    """
+    try:
+        from data_pipeline.schema import query_table as _query_table
+        df = _query_table(_cohort_stats_table())
+    except Exception as exc:
+        logging.warning("[cohort_stats] load failed: %s", exc)
+        return {}
+    out: Dict[str, dict] = {}
+    for _, row in df.iterrows():
+        try:
+            out[row["cohort_key"]] = {"n": int(row["n"]), "histogram": json.loads(row["histogram_json"])}
+        except (ValueError, TypeError, json.JSONDecodeError):
+            continue
+    return out
 
-    def fetch(url, params):
-        for attempt in range(max_retries + 1):
-            try:
-                r = session.get(url, headers=headers, params=params, timeout=10)
-                if r.status_code == 200:
-                    return r.json()
-                if r.status_code == 429:
-                    base = 2 * (attempt + 1)
-                    time.sleep(base + random.uniform(0, base * 0.5))
-            except requests.RequestException:
-                if attempt < max_retries:
-                    time.sleep(1 + random.uniform(0, 0.5))
+
+def _lookup_cohort(kind: str, field_group: str, bucket: str) -> Optional[dict]:
+    """
+    kind: "fame" or "paper". Backoff per design doc 3.1: specific bucket ->
+    field-wide ("<field>|any") -> global ("global|any") -- whichever is first
+    found with n >= MIN_COHORT_SIZE. Returns None only if the whole table is
+    empty (batch job never ran), which callers treat as "no signal available."
+    """
+    stats = load_cohort_stats()
+    if not stats:
         return None
+    for key in (f"{kind}:{field_group}|{bucket}", f"{kind}:{field_group}|any", f"{kind}:global|any"):
+        cohort = stats.get(key)
+        if cohort and cohort["n"] >= MIN_COHORT_SIZE:
+            return cohort
+    # Nothing met the size floor (e.g. a brand-new corpus) -- fall back to
+    # whatever's biggest rather than refusing to score at all.
+    candidates = [
+        stats.get(f"{kind}:{field_group}|{bucket}"),
+        stats.get(f"{kind}:{field_group}|any"),
+        stats.get(f"{kind}:global|any"),
+    ]
+    candidates = [c for c in candidates if c]
+    return max(candidates, key=lambda c: c["n"]) if candidates else None
 
-    # arxiv_id is either a real arXiv ID or "s2:<hash>" for S2-native records
-    # that never had an arXiv paper (~most of the live corpus, in practice --
-    # confirmed live 2026-07-26). Querying those as "ARXIV:s2:<hash>" always
-    # 404s before falling through to the fuzzy title search below; querying the
-    # S2 ID directly is both cheaper (no wasted round trip) and more accurate
-    # (exact match instead of a fuzzy title guess).
-    if paper.arxiv_id and paper.arxiv_id.startswith("s2:"):
-        data = fetch(
-            f"https://api.semanticscholar.org/graph/v1/paper/{paper.arxiv_id[len('s2:'):]}",
-            {"fields": "authors.citationCount"},
-        )
-        if data:
-            auth_cites = [a.get("citationCount", 0) for a in data.get("authors", []) if a.get("citationCount")]
-            if auth_cites:
-                return max(auth_cites)
-    elif paper.arxiv_id:
-        data = fetch(
-            f"https://api.semanticscholar.org/graph/v1/paper/ARXIV:{paper.arxiv_id.split('v')[0]}",
-            {"fields": "authors.citationCount"},
-        )
-        if data:
-            auth_cites = [a.get("citationCount", 0) for a in data.get("authors", []) if a.get("citationCount")]
-            if auth_cites:
-                return max(auth_cites)
 
-    data = fetch(
-        "https://api.semanticscholar.org/graph/v1/paper/search",
-        {"query": paper.title, "limit": 1, "fields": "title,citationCount,authors.citationCount"},
+def compute_impact(
+    paper: Paper, age_days: float, h_utility: float, weights: dict,
+) -> Tuple[Optional[float], Optional[float], bool]:
+    """
+    moneyball-cross-domain-design.md 3.2: every present component is a
+    within-field percentile, blended with renormalization over whichever
+    components actually apply. Returns (score, h_fame, paper_signal_used):
+
+    - score is None when BOTH the fame and paper-citation signals are absent
+      (fame fully decayed by age AND the paper's cohort is uninformative) --
+      a genuine "nothing to measure yet" state (M12), never silently replaced
+      by a pure-utility number wearing an "impact" label.
+    - h_fame is None whenever the fame term didn't contribute, so callers can
+      write an honest bullet instead of a fabricated tier.
+    """
+    fg = classify_field_group(json.dumps(paper.fields_of_study or []))
+    fame_weight = weights["weight_fame"] * max(0.0, 1 - age_days / FAME_DECAY_DAYS)
+
+    fame_cohort = _lookup_cohort("fame", fg, author_count_bucket(paper.author_count))
+    fame_present = fame_weight > 0 and fame_cohort is not None
+
+    paper_cohort = _lookup_cohort("paper", fg, age_bucket_label(age_days))
+    paper_present = (
+        paper_cohort is not None
+        and _cohort_frac_zero(paper_cohort["histogram"], paper_cohort["n"]) < PAPER_SIGNAL_FRAC_ZERO_GATE
     )
-    if data and data.get("data"):
-        auth_cites = [a.get("citationCount", 0) for a in data["data"][0].get("authors", []) if a.get("citationCount")]
-        return max(auth_cites) if auth_cites else 0
-    return 0
+
+    if not fame_present and not paper_present:
+        return None, None, False
+
+    parts: List[Tuple[float, float]] = []
+    h_fame_val: Optional[float] = None
+    if fame_present:
+        h_fame_val = _midrank_percentile(paper.max_author_citations, fame_cohort["histogram"], fame_cohort["n"])
+        parts.append((fame_weight, h_fame_val))
+    if paper_present:
+        h_paper_val = _midrank_percentile(paper.citation_count, paper_cohort["histogram"], paper_cohort["n"])
+        parts.append((weights["weight_paper"], h_paper_val))
+    parts.append((weights["weight_utility"], h_utility))
+
+    tot = sum(w for w, _ in parts)
+    score = (sum(w * v for w, v in parts) / tot) if tot > 0 else None
+    return score, h_fame_val, paper_present
+
+
+def _fame_bullet(h_fame: Optional[float], max_author_citations: int, enriched_at: Optional[str]) -> str:
+    """4.2: an honest label, not a fabricated 'Unknown authors' -- distinguishes
+    'no fame signal in the blend right now' (h_fame is None: too old or no
+    cohort data), from a real computed fame tier."""
+    if h_fame is None:
+        if not enriched_at:
+            return "🌱 **Emerging:** Author citation data not yet available."
+        return "🌱 **Emerging:** Newer authors; relies on merit."
+    if h_fame >= 90:
+        return "🚀 **Distribution:** Top-decile author influence for this field."
+    if h_fame >= 70:
+        return "📢 **Reach:** Established track record for this field."
+    if h_fame >= 40:
+        return "📈 **Momentum:** Authors have some prior traction."
+    return "🌱 **Emerging:** Newer authors; relies on merit."
 
 
 def resolve_moneyball_weights(quality_modifier: str = "any") -> dict:
@@ -1517,7 +1871,15 @@ def resolve_moneyball_weights(quality_modifier: str = "any") -> dict:
     if os.path.exists("moneyball_weights.json"):
         try:
             with open("moneyball_weights.json", "r") as f:
-                return json.load(f)
+                loaded = json.load(f)
+            # train_and_deploy.py (dormant, pre-Phase-4) still emits the old
+            # weight_hype/weight_sniper/weight_fame/weight_utility shape -- a
+            # stale file in that format is missing weight_paper, which would
+            # KeyError deep inside compute_impact(). Fall back to the current
+            # default rather than crash on an incompatible on-disk file.
+            if isinstance(loaded, dict) and {"weight_fame", "weight_paper", "weight_utility"} <= loaded.keys():
+                return loaded
+            logging.warning("[moneyball] moneyball_weights.json is in an outdated format, ignoring it.")
         except (OSError, json.JSONDecodeError):
             pass
     return DEFAULT_MONEYBALL_WEIGHTS
@@ -1526,41 +1888,39 @@ def resolve_moneyball_weights(quality_modifier: str = "any") -> dict:
 def predict_citations_direct(
     target_papers: List[Paper],
     llm_config: LLMConfig,
+    query_brief: str = "",
     quality_modifier: str = "any",
     on_progress: Optional[Callable[[int, int], None]] = None,
 ) -> List[Paper]:
-    """MONEYBALL PREDICTOR: Hybrid Author Data + Custom LLM Narrative.
+    """MONEYBALL PREDICTOR: cohort-percentile fame/paper signal + LLM utility (Phase 4).
 
-    S2 citation lookups and LLM narrative calls run concurrently across two
-    separate bounded pools (T-68, docs/reranking-stage-latency-design.md) —
-    S2_MAX_CONCURRENCY stays small/conservative since no verified authenticated-
-    tier rate limit exists for it in this repo; LLM_MAX_CONCURRENCY is shared
-    with Stage 7's summarization call. The scoring math below stays serial —
-    it's pure CPU, no reason to parallelize it.
+    Fame and paper-citation signals are read straight off the hydrated Paper
+    (corpus-sourced, 4.1) -- no live S2 call in the request path. Only the LLM
+    utility narrative needs network I/O now, so there's a single bounded pool,
+    not the two-pool S2+LLM split this used to need (T-68 is moot once S2 is
+    gone from here). See compute_impact() for the percentile blend + absence
+    propagation, and moneyball-cross-domain-design.md for the full design.
     """
     if not target_papers:
         return target_papers
 
     weights = resolve_moneyball_weights(quality_modifier)
-    s2_key = _get_secret("S2_API_KEY")
     has_llm = bool(llm_config and llm_config.api_key and llm_config.api_key.strip())
-
-    def _fetch_s2(p: Paper) -> int:
-        n = get_s2_citation_stats(p, s2_key)
-        if not s2_key:
-            time.sleep(0.3)  # unauthenticated tier: stay well under 1 req/sec per worker
-        return n
+    brief = (query_brief or "").strip()
 
     def _fetch_narrative(p: Paper) -> str:
         if not has_llm:
             return ""
         prompt = textwrap.dedent(f"""
-            Analyze this abstract.
-            1. Rate 'Citation Potential' (0-10) based on market fit (Broad/Hot = High, Niche = Low).
+            Analyze this abstract against the search brief below.
+            1. Rate 'Utility' (0-10): is the method specific, are claims supported
+               by stated evidence, is the contribution concrete, and how well does
+               this paper answer the brief?
             2. Write 2 short, plain English sentences explaining the score.
-               - Sentence 1 (Market Fit): Why is this topic hot or niche? (Do NOT start with "Market Fit:")
-               - Sentence 2 (Contribution): What is the specific value? (Do NOT start with "Contribution:")
+               - Sentence 1 (Specificity): Is the method/claim specific and evidence-backed? (Do NOT start with "Specificity:")
+               - Sentence 2 (Contribution): What is the specific value, relative to the brief? (Do NOT start with "Contribution:")
 
+            Brief: {brief[:400]}
             Title: {p.title}
             Abstract: {p.abstract[:800]}...
 
@@ -1574,65 +1934,28 @@ def predict_citations_direct(
             logging.warning("[Stage6] moneyball_narrative call failed, using heuristic fallback: %s", e)
             return ""
 
-    max_auth_cites_by_idx: List[int] = [0] * len(target_papers)
     raw_by_idx: List[str] = [""] * len(target_papers)
-    completed_subtasks = 0
-    last_reported = 0
+    completed = 0
 
-    with ThreadPoolExecutor(max_workers=S2_MAX_CONCURRENCY) as s2_pool, \
-            ThreadPoolExecutor(max_workers=LLM_MAX_CONCURRENCY) as llm_pool:
-        s2_futures = {s2_pool.submit(_fetch_s2, p): i for i, p in enumerate(target_papers)}
-        llm_futures = {llm_pool.submit(_fetch_narrative, p): i for i, p in enumerate(target_papers)}
-
-        for future in as_completed(list(s2_futures) + list(llm_futures)):
-            if future in s2_futures:
-                max_auth_cites_by_idx[s2_futures[future]] = future.result()
-            else:
-                raw_by_idx[llm_futures[future]] = future.result()
-            completed_subtasks += 1
-            papers_done = completed_subtasks // 2
-            if on_progress and papers_done > last_reported:
-                last_reported = papers_done
-                on_progress(papers_done, len(target_papers))
+    with ThreadPoolExecutor(max_workers=LLM_MAX_CONCURRENCY) as llm_pool:
+        futures = {llm_pool.submit(_fetch_narrative, p): i for i, p in enumerate(target_papers)}
+        for future in as_completed(futures):
+            raw_by_idx[futures[future]] = future.result()
+            completed += 1
+            if on_progress and (completed == len(target_papers) or completed % 10 == 0):
+                on_progress(completed, len(target_papers))
 
     for i, p in enumerate(target_papers):
-        max_auth_cites = max_auth_cites_by_idx[i]
-
         is_fresh = False
+        age_days = 9999.0
         try:
-            days_old = (datetime.now().date() - p.submitted_date.date()).days
-            if days_old <= 5:
+            age_days = float((datetime.now().date() - p.submitted_date.date()).days)
+            if age_days <= 5:
                 is_fresh = True
         except Exception:
             pass
 
-        if max_auth_cites > 0:
-            h1_fame = min(math.log(max_auth_cites + 1) * 8, 95)
-            fame_label = "real"
-        elif is_fresh:
-            fame_label = "too_new"
-            h1_fame = 0.0
-        else:
-            h1_fame = 0.0
-            fame_label = "none"
-
-        t_lower = p.title.lower()
-        h2_hype = 0
-        if "benchmark" in t_lower or "dataset" in t_lower:
-            h2_hype += 50
-        if "survey" in t_lower:
-            h2_hype += 40
-        if "llm" in t_lower:
-            h2_hype += 10
-
-        h3_sniper = 0
-        if "benchmark" in t_lower:
-            h3_sniper += 50
-        niche = ["lidar", "3d", "audio", "wireless", "agriculture", "traffic", "physics"]
-        if any(n in t_lower for n in niche):
-            h3_sniper -= 20
-
-        h4_utility = 50.0
+        h_utility = 50.0
         content_bullets = [
             "The topic appears relevant to current research trends.",
             "The paper proposes a specific contribution to the field.",
@@ -1657,48 +1980,46 @@ def predict_citations_direct(
                     score_val = float(score_val) if score_val is not None else 5.0
                 except (TypeError, ValueError):
                     score_val = 5.0
-                h4_utility = score_val * 10
+                h_utility = score_val * 10
 
                 if "bullets" in parsed and isinstance(parsed["bullets"], list):
                     content_bullets = [
-                        b.replace("Market Fit:", "").replace("Contribution:", "").strip()
+                        b.replace("Specificity:", "").replace("Contribution:", "").strip()
                         for b in parsed["bullets"][:2]
                     ]
         except (json.JSONDecodeError, ValueError, KeyError):
             pass
 
-        if fame_label == "too_new":
-            p.predicted_citations = -1.0  # sentinel: "unrated"
+        h_fame: Optional[float] = None
+        gated = False
+        if is_fresh:
+            p.predicted_citations = -1.0  # sentinel: "too new to rate" (unchanged, pre-Phase-4 behavior)
         else:
-            score = (
-                h1_fame * weights["weight_fame"]
-                + h2_hype * weights["weight_hype"]
-                + h3_sniper * weights["weight_sniper"]
-                + h4_utility * weights["weight_utility"]
-            )
-            if quality_modifier == "recent":
-                score += compute_recency_score(p.submitted_date) * RECENCY_BONUS_MAX
-            p.predicted_citations = score
+            score, h_fame, _paper_used = compute_impact(p, age_days, h_utility, weights)
+            if score is None:
+                gated = True
+                p.predicted_citations = -2.0  # sentinel: "gated" -- cohort uninformative, not silently faked (M12)
+            else:
+                if quality_modifier == "recent":
+                    score += compute_recency_score(p.submitted_date) * RECENCY_BONUS_MAX
+                p.predicted_citations = score
 
         final_bullets = []
-        if fame_label == "real":
-            if max_auth_cites > 3000:
-                final_bullets.append("🚀 **Distribution:** High influence author/lab.")
-            elif max_auth_cites > 500:
-                final_bullets.append("📢 **Reach:** Established track record.")
-            elif max_auth_cites > 100:
-                final_bullets.append("📈 **Momentum:** Authors have prior traction.")
-            else:
-                final_bullets.append("🌱 **Emerging:** Newer authors; relies on merit.")
-        elif fame_label == "too_new":
+        if is_fresh:
             final_bullets.append("🆕 **Too new for impact score:** Citation data unavailable. Ranked by relevance only.")
             if p.semantic_reason:
                 final_bullets.append(f"✨ **Relevance Insight:** Ranked highly because: {p.semantic_reason}")
+        elif gated:
+            final_bullets.append(
+                "📊 **Ranked by relevance.** Papers in this field accrue citations over a longer window than this score covers."
+            )
+            if p.semantic_reason:
+                final_bullets.append(f"✨ **Relevance Insight:** Ranked highly because: {p.semantic_reason}")
         else:
-            final_bullets.append("🌱 **Emerging:** Unknown authors.")
+            final_bullets.append(_fame_bullet(h_fame, p.max_author_citations, p.enriched_at))
 
         if len(content_bullets) >= 1:
-            final_bullets.append(f"🎯 **Market Fit:** {content_bullets[0]}")
+            final_bullets.append(f"🎯 **Fit:** {content_bullets[0]}")
         if len(content_bullets) >= 2:
             final_bullets.append(f"💡 **Contribution:** {content_bullets[1]}")
 
@@ -1719,9 +2040,19 @@ def compute_recency_score(submitted_date: datetime, max_days: int = 30) -> float
 
 
 def assign_heuristic_citations_free(papers: List[Paper]) -> List[Paper]:
+    """Free-tier (no LLM) Moneyball fallback. p.llm_relevance_score is always
+    real by this point (classification already set it, from CrossEncoder or
+    heuristic_classify_papers_free); p.semantic_relevance can legitimately be
+    None for an FTS-only paper (D10) -- `or 0.0` there would dock it up to 30%
+    for lacking a dense score it was never supposed to have. Fall back to the
+    already-real llm_relevance_score instead of a punishing zero."""
     if not papers:
         return papers
-    scores = [(p.llm_relevance_score or 0.0) * 0.7 + (p.semantic_relevance or 0.0) * 0.3 for p in papers]
+    scores = [
+        (p.llm_relevance_score or 0.0) * 0.7
+        + (p.semantic_relevance if p.semantic_relevance is not None else (p.llm_relevance_score or 0.0)) * 0.3
+        for p in papers
+    ]
     if not scores:
         return papers
     min_s, max_s = min(scores), max(scores)

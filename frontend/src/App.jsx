@@ -12,7 +12,7 @@ const STEPS = [
   { n:"3", name:"Semantic Rerank", d:"SPECTER2 asymmetric retrieval", t:"2.0s" },
   { n:"4", name:"Precision Rerank", d:"CrossEncoder + highlights", t:"2.5s" },
   { n:"5", name:"Classify", d:"Primary / secondary / off-topic", t:"0.5s" },
-  { n:"6", name:"Impact Score", d:"Moneyball citation engine", t:"6.0s" },
+  { n:"6", name:"Attention Score", d:"Moneyball cohort-percentile engine", t:"6.0s" },
   { n:"7", name:"Summarize", d:"Plain English for top N", t:"3.0s" },
 ];
 
@@ -24,7 +24,7 @@ const STEPS = [
 const MODELS = {
   openai: ["gpt-5.2", "gpt-5", "gpt-5-mini", "gpt-4.1-mini", "gpt-4o-mini", "o1"],
   gemini: ["gemini-3-pro-preview", "gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.5-pro"],
-  groq: ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+  groq: ["qwen/qwen3.6-27b", "openai/gpt-oss-20b"],
   anthropic: ["claude-sonnet-5", "claude-opus-4-8", "claude-haiku-4-5-20251001"],
   openrouter: [],
   ollama_local: [],
@@ -53,6 +53,10 @@ const QIL_SOURCE_LABELS = { llm_groq: "Groq", llm_openrouter: "OpenRouter", llm_
 // Phase 1 split-pane layout (docs/asta-ui-comparison-design.md §10): results
 // are paginated in flat rank order, independent of primary/secondary grouping.
 const PAGE_SIZE = 10;
+
+// F12: arXiv scout is due every 2 days once cron is on -- 3 days gives a day
+// of buffer before flagging staleness to the user.
+const STALE_DAYS_THRESHOLD = 3;
 
 // Truncated page-number list for the pagination footer, e.g. [1,'…',4,5,6,'…',12].
 // Always keeps the first/last page and a small window around the current one so
@@ -100,7 +104,7 @@ function Card({ p, i }) {
       <div style={{ display:"flex", gap:14, alignItems:"flex-start" }}>
         <div style={{
           width:32, height:32, borderRadius:8,
-          background: p.tooNew ? "var(--warm)" : "var(--teal)",
+          background: (p.tooNew || p.gated) ? "var(--warm)" : "var(--teal)",
           color:"#fff", display:"flex", alignItems:"center", justifyContent:"center",
           fontFamily:"var(--mono)", fontSize:13, fontWeight:600, flexShrink:0, marginTop:1,
         }}>{p.rank}</div>
@@ -146,8 +150,8 @@ function Card({ p, i }) {
           )}
         </div>
         <div style={{ textAlign:"right", flexShrink:0 }}>
-          <div style={{ fontSize:20, fontWeight:700, fontFamily:"var(--mono)", color:p.tooNew?"var(--warm)":"var(--teal)" }}>{p.tooNew?"—":p.score}</div>
-          <div style={{ fontSize:8, color:"var(--dim)", textTransform:"uppercase", letterSpacing:"0.06em", marginTop:2 }}>{p.tooNew?"new":"impact"}</div>
+          <div style={{ fontSize:20, fontWeight:700, fontFamily:"var(--mono)", color:(p.tooNew||p.gated)?"var(--warm)":"var(--teal)" }}>{(p.tooNew||p.gated)?"—":p.score}</div>
+          <div style={{ fontSize:8, color:"var(--dim)", textTransform:"uppercase", letterSpacing:"0.06em", marginTop:2 }}>{p.tooNew?"new":p.gated?"n/a":"attention"}</div>
         </div>
       </div>
 
@@ -218,7 +222,7 @@ function Rail({
   mode, open, onToggle,
   q, setQ, range, setRange, provider, changeProvider, apiKey, setApiKey, model, setModel,
   needsKey, exclude, setExclude, showExclude, setShowExclude, canSearch, onSearch, error,
-  step, stageDetails, meta,
+  step, stageDetails, meta, maxResults, setMaxResults,
 }) {
   if (!open) {
     return (
@@ -295,11 +299,17 @@ function Rail({
           />
           <div style={{ display:"flex", gap:6, flexWrap:"wrap", marginBottom:8 }}>
             <select value={range} onChange={e=>setRange(e.target.value)} style={{ padding:"6px 8px", borderRadius:7, border:"1px solid var(--line)", fontSize:11, fontFamily:"var(--sans)", background:"var(--cream)", color:"var(--fg)", cursor:"pointer" }}>
-              <option>Last 3 Days</option><option>Last Week</option><option>Last Month</option><option>Last 3 Months</option><option>All Time</option>
+              <option>Last 3 Days</option><option>Last Week</option><option>Last Month</option><option>Last 3 Months</option><option>Last 2 Years</option>
             </select>
             <select value={provider} onChange={e=>changeProvider(e.target.value)} style={{ padding:"6px 8px", borderRadius:7, border:"1px solid var(--line)", fontSize:11, fontFamily:"var(--sans)", background:"var(--cream)", color:"var(--fg)", cursor:"pointer" }}>
               <option value="free">Free Local</option><option value="openai">OpenAI</option><option value="gemini">Gemini 3</option><option value="groq">Groq</option><option value="anthropic">Anthropic</option><option value="openrouter">OpenRouter</option><option value="ollama_local">Ollama (Local)</option><option value="ollama_cloud">Ollama (Cloud)</option>
             </select>
+            <label style={{ display:"flex", alignItems:"center", gap:6, padding:"6px 8px", borderRadius:7, border:"1px solid var(--line)", fontSize:11, fontFamily:"var(--sans)", color:"var(--dim)" }}>
+              Results
+              <input type="range" className="results-slider" min={1} max={20} step={1}
+                value={maxResults} onChange={e=>setMaxResults(Number(e.target.value))} />
+              <span style={{ color:"var(--fg)", fontFamily:"var(--mono)", fontWeight:600, minWidth:16, textAlign:"right" }}>{maxResults}</span>
+            </label>
           </div>
           {provider !== "free" && (
             <div style={{ display:"flex", flexDirection:"column", gap:6, marginBottom:8 }}>
@@ -421,6 +431,7 @@ export default function App() {
   const [model, setModel] = useState("");
   const [range, setRange] = useState("Last Month");
   const [exclude, setExclude] = useState("");
+  const [maxResults, setMaxResults] = useState(20);
   const [papers, setPapers] = useState([]);
   const [meta, setMeta] = useState(null);
   const [error, setError] = useState(null);
@@ -430,9 +441,13 @@ export default function App() {
     localStorage.getItem("theme") ||
     (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")
   );
+  const [health, setHealth] = useState(null);
   const ref = useRef(null);
 
   useEffect(() => { localStorage.setItem("theme", theme); }, [theme]);
+  useEffect(() => {
+    fetch("/api/health").then(r => r.json()).then(setHealth).catch(() => {});
+  }, []);
 
   const needsKey = provider !== "free" && provider !== "ollama_local";
   const canSearch = q.trim() && (!needsKey || apiKey.trim());
@@ -452,7 +467,7 @@ export default function App() {
     setRailOpen(true);
     streamSearch(
       {
-        query: q, exclude, date_range: range, provider, top_n: 5,
+        query: q, exclude, date_range: range, provider, max_results: maxResults,
         api_key: needsKey ? apiKey : null,
         model: provider !== "free" ? (model || MODELS[provider][0] || "") : null,
       },
@@ -488,7 +503,7 @@ export default function App() {
       md += `## #${p.rank}: ${p.title}\n\n`;
       md += `- **Authors:** ${p.authors.join(", ")}\n`;
       md += `- **Venue:** ${p.venue || "N/A"}\n`;
-      md += `- **Impact score:** ${p.tooNew ? "Too new to rate" : p.score}\n`;
+      md += `- **Attention score:** ${p.tooNew ? "Too new to rate" : p.gated ? "Ranked by relevance (not enough citation signal yet)" : p.score}\n`;
       md += `- **Focus:** ${p.focus}\n`;
       md += `- **Relevance:** ${(p.rel*100).toFixed(0)}%\n`;
       md += `- **arXiv:** ${p.arxiv}\n\n`;
@@ -592,6 +607,22 @@ export default function App() {
         .app-root{ transition:background-color 0.2s ease, color 0.2s ease; }
         .result-card{ transition:transform 0.15s ease, box-shadow 0.15s ease; }
         .result-card:hover{ transform:translateY(-2px); box-shadow:var(--card-shadow); }
+        .results-slider{
+          -webkit-appearance:none; appearance:none;
+          width:90px; height:4px; border-radius:2px;
+          background:var(--line); outline:none; cursor:pointer; vertical-align:middle;
+        }
+        .results-slider::-webkit-slider-thumb{
+          -webkit-appearance:none; appearance:none;
+          width:14px; height:14px; border-radius:50%;
+          background:var(--teal); cursor:pointer;
+          border:2px solid var(--card); box-shadow:0 1px 3px rgba(0,0,0,0.25);
+        }
+        .results-slider::-moz-range-thumb{
+          width:14px; height:14px; border-radius:50%; border:2px solid var(--card);
+          background:var(--teal); cursor:pointer; box-shadow:0 1px 3px rgba(0,0,0,0.25);
+        }
+        .results-slider::-moz-range-track{ height:4px; border-radius:2px; background:var(--line); }
         button:not(:disabled){ transition:transform 0.08s ease; }
         button:not(:disabled):active{ transform:scale(0.96); }
         @media (max-width:860px){
@@ -626,6 +657,16 @@ export default function App() {
         </div>
       </nav>
 
+      {/* ── STALE CORPUS BANNER (F12) ── */}
+      {health && health.days_stale != null && health.days_stale >= STALE_DAYS_THRESHOLD && (
+        <div style={{
+          padding:"8px 22px", background:"var(--error-bg)", borderBottom:"1px solid var(--error-border)",
+          fontSize:12, color:"var(--error-fg)", fontFamily:"var(--sans)", textAlign:"center",
+        }}>
+          Corpus data is {Math.floor(health.days_stale)} days old (last updated {health.built_at?.slice(0,10)}) — recent-date searches may return few or no results.
+        </div>
+      )}
+
       {/* ── MENU DRAWER ── */}
       <Drawer open={menu} onClose={() => setMenu(false)} title="Menu">
         <div style={{ display:"flex", flexDirection:"column", gap:0 }}>
@@ -655,13 +696,13 @@ export default function App() {
       {/* ── ABOUT DRAWER ── */}
       <Drawer open={about} onClose={() => setAbout(false)} title="About" width={340}>
         <p style={{ fontSize:14, lineHeight:1.7, color:"var(--fg)", marginBottom:20 }}>
-          Research Agent searches a pre-built corpus of <strong>385,000+ papers</strong> using a hybrid LanceDB retrieval pipeline, then ranks them by predicted citation impact and explains each one in plain English.
+          Research Agent searches a pre-built corpus of <strong>385,000+ papers</strong> using a hybrid LanceDB retrieval pipeline, then ranks them by early attention and explains each one in plain English.
         </p>
 
         <div style={{ background:"var(--teal-soft)", borderRadius:12, padding:16, marginBottom:22 }}>
           <div style={{ fontSize:10, fontWeight:700, color:"var(--teal)", textTransform:"uppercase", letterSpacing:"0.08em", marginBottom:8 }}>How ranking works</div>
           <p style={{ fontSize:12, lineHeight:1.6, color:"var(--fg)", marginBottom:0, opacity:0.85 }}>
-            The Moneyball engine uses <strong>84% hard data</strong> (author citation velocity from Semantic Scholar) and <strong>16% soft data</strong> (LLM content analysis) to predict 1-year citation impact — a 6x improvement over LLM-only ranking.
+            The Moneyball engine blends three signals, each measured as a percentile against similar papers so no single field is favored just for having more citations or more co-authors: author track record (decaying as a paper ages), the paper's own citations so far, and an LLM's read of the abstract against your brief. A 2-year window is below the literature's minimum for true citation impact, so this measures <strong>early attention</strong>, not long-run impact — and when a paper's peer group has too little signal to compare against yet, it's ranked by relevance instead of showing a misleading number.
           </p>
         </div>
 
@@ -702,7 +743,7 @@ export default function App() {
               Find the research that matters
             </h1>
             <p style={{ fontSize:15, color:"rgba(255,255,255,0.75)", maxWidth:480, margin:"0 auto", lineHeight:1.5 }}>
-              385,000+ AI papers, ranked by predicted citation impact.
+              385,000+ AI papers, ranked by early attention.
             </p>
           </div>
 
@@ -728,11 +769,20 @@ export default function App() {
                 <select value={range} onChange={e=>setRange(e.target.value)} style={{
                   padding:"6px 10px", borderRadius:8, border:"1px solid var(--line)",
                   fontSize:12, fontFamily:"var(--sans)", background:"var(--cream)", color:"var(--fg)", cursor:"pointer",
-                }}><option>Last 3 Days</option><option>Last Week</option><option>Last Month</option><option>Last 3 Months</option><option>All Time</option></select>
+                }}><option>Last 3 Days</option><option>Last Week</option><option>Last Month</option><option>Last 3 Months</option><option>Last 2 Years</option></select>
                 <select value={provider} onChange={e=>changeProvider(e.target.value)} style={{
                   padding:"6px 10px", borderRadius:8, border:"1px solid var(--line)",
                   fontSize:12, fontFamily:"var(--sans)", background:"var(--cream)", color:"var(--fg)", cursor:"pointer",
                 }}><option value="free">Free Local</option><option value="openai">OpenAI</option><option value="gemini">Gemini 3</option><option value="groq">Groq</option><option value="anthropic">Anthropic</option><option value="openrouter">OpenRouter</option><option value="ollama_local">Ollama (Local)</option><option value="ollama_cloud">Ollama (Cloud)</option></select>
+                <label style={{
+                  display:"flex", alignItems:"center", gap:7, padding:"6px 10px", borderRadius:8,
+                  border:"1px solid var(--line)", fontSize:12, fontFamily:"var(--sans)", color:"var(--dim)",
+                }}>
+                  Results
+                  <input type="range" className="results-slider" min={1} max={20} step={1}
+                    value={maxResults} onChange={e=>setMaxResults(Number(e.target.value))} />
+                  <span style={{ color:"var(--fg)", fontFamily:"var(--mono)", fontWeight:600, minWidth:16, textAlign:"right" }}>{maxResults}</span>
+                </label>
                 <button onClick={() => setShowExclude(!showExclude)} style={{
                   background:"none", border:"none", cursor:"pointer",
                   fontSize:11, color:"var(--dim)", fontFamily:"var(--sans)", padding:"6px 2px",
@@ -828,7 +878,7 @@ export default function App() {
                     <span style={{opacity:0.3}}>·</span>
                     <span>{primaryCount} primary, {secondaryCount} secondary</span>
                     <span style={{opacity:0.3}}>·</span>
-                    <span>ranked by impact</span>
+                    <span>ranked by early attention</span>
                     <span style={{ marginLeft:"auto" }}>
                       <button onClick={exportResults} style={{
                         background:"none", border:"1px solid var(--line)", borderRadius:8,
@@ -917,6 +967,7 @@ export default function App() {
             showExclude={showExclude} setShowExclude={setShowExclude}
             canSearch={canSearch} onSearch={search} error={error}
             step={step} stageDetails={stageDetails} meta={meta}
+            maxResults={maxResults} setMaxResults={setMaxResults}
           />
         </div>
       )}

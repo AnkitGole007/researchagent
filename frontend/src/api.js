@@ -11,6 +11,7 @@ function normalizePaper(p) {
     ...p,
     rel: p.relevance,
     tooNew: p.too_new,
+    gated: p.gated,  // Phase 4/M12: cohort uninformative for this field+age -- "ranked by relevance" state
     arxiv: p.arxiv_url,
     pdf: p.pdf_url,
   };

@@ -12,6 +12,33 @@ import pyarrow as pa
 
 VECTOR_DIM = 768
 TABLE_NAME = "papers"
+AUTHORS_TABLE_NAME = "authors"
+COHORT_STATS_TABLE_NAME = "cohort_stats"
+
+# Phase 4: precomputed percentile cohorts for Moneyball's h_fame/h_paper terms.
+# One row per cohort (e.g. "fame:cs|4-6", "paper:cs|13-26", plus the "|any" and
+# "global|any" backoff targets) -- a tiny table (a few dozen rows), read whole
+# into memory once per backend process. histogram_json is a JSON-encoded sorted
+# [[value, count], ...] list, not a raw per-row array -- citation counts repeat
+# heavily (especially zero), so a value->count histogram is both exact (unlike
+# sampled percentile breakpoints) and far smaller than one entry per corpus row.
+COHORT_STATS_SCHEMA = pa.schema([
+    pa.field("cohort_key",      pa.string()),
+    pa.field("n",               pa.int32()),
+    pa.field("histogram_json",  pa.string()),
+    pa.field("computed_at",     pa.string()),
+])
+
+# Author-fame cache (3.3): keyed on S2's disambiguated authorId, not name -- avoids
+# the same-name-different-person mixups that plain author-name matching risks.
+# citation_count is a high-water mark (S2 counts only grow); refreshed_at drives
+# its own re-resolution cadence, independent of the papers table's enriched_at.
+AUTHORS_SCHEMA = pa.schema([
+    pa.field("author_id",      pa.string()),
+    pa.field("name",           pa.string()),
+    pa.field("citation_count", pa.int32()),
+    pa.field("refreshed_at",   pa.string()),
+])
 
 
 @dataclass
@@ -51,6 +78,12 @@ LANCEDB_SCHEMA = pa.schema([
     pa.field("arxiv_url",            pa.string()),
     pa.field("source",               pa.string()),
     pa.field("doi",                  pa.string()),
+    pa.field("enriched_at",          pa.string()),        # ISO date; "" = never Stage-3-enriched
+    pa.field("openalex_refreshed_at", pa.string()),       # ISO date; "" = never OpenAlex-refreshed
+    pa.field("github_stars",         pa.int32()),         # engagement signal (3.5), under-30-day papers only
+    pa.field("hn_points",            pa.int32()),         # engagement signal (3.5), under-30-day papers only
+    pa.field("engagement_refreshed_at", pa.string()),     # ISO date; "" = never engagement-checked
+    pa.field("author_count",         pa.int32()),         # len(authors) at ingest -- cohort key for Phase 4 percentile scoring
     pa.field("has_embedding",        pa.bool_()),
     pa.field("vector",               pa.list_(pa.float32(), VECTOR_DIM)),
 ])
@@ -106,6 +139,29 @@ def connect_lancedb(local_path: Optional[str] = None):
     )
 
 
+def _ensure_new_columns(table):
+    """
+    Add any LANCEDB_SCHEMA columns an already-existing table is missing.
+    db.open_table() returns the table's own persisted schema, not LANCEDB_SCHEMA --
+    a table created before a field existed (e.g. the live R2 corpus predates
+    enriched_at/openalex_refreshed_at) never gets it just by changing this file.
+    Idempotent (checked every open, cheap no-op once caught up); string-typed only,
+    since every field added post-launch so far has been one.
+    """
+    existing_names = set(table.schema.names)
+    missing = [f for f in LANCEDB_SCHEMA if f.name not in existing_names]
+    if not missing:
+        return
+    transforms = {}
+    for f in missing:
+        if pa.types.is_string(f.type):
+            transforms[f.name] = "''"
+        elif pa.types.is_integer(f.type):
+            transforms[f.name] = "0"
+    if transforms:
+        table.add_columns(transforms)
+
+
 def get_or_create_papers_table(db):
     """
     Open the 'papers' table if it exists, otherwise create it with LANCEDB_SCHEMA.
@@ -113,8 +169,26 @@ def get_or_create_papers_table(db):
     """
     existing = db.list_tables().tables
     if TABLE_NAME in existing:
-        return db.open_table(TABLE_NAME)
+        table = db.open_table(TABLE_NAME)
+        _ensure_new_columns(table)
+        return table
     return db.create_table(TABLE_NAME, schema=LANCEDB_SCHEMA, mode="create")
+
+
+def get_or_create_authors_table(db):
+    """Open the 'authors' fame-cache table if it exists, otherwise create it."""
+    existing = db.list_tables().tables
+    if AUTHORS_TABLE_NAME in existing:
+        return db.open_table(AUTHORS_TABLE_NAME)
+    return db.create_table(AUTHORS_TABLE_NAME, schema=AUTHORS_SCHEMA, mode="create")
+
+
+def get_or_create_cohort_stats_table(db):
+    """Open the 'cohort_stats' table if it exists, otherwise create it."""
+    existing = db.list_tables().tables
+    if COHORT_STATS_TABLE_NAME in existing:
+        return db.open_table(COHORT_STATS_TABLE_NAME)
+    return db.create_table(COHORT_STATS_TABLE_NAME, schema=COHORT_STATS_SCHEMA, mode="create")
 
 
 def query_table(table, filter: Optional[str] = None, columns: Optional[List[str]] = None):
@@ -141,6 +215,12 @@ def paper_to_row(p: PaperRecord, vector=None, has_embedding: bool = False) -> di
         "arxiv_url":            p.arxiv_url or "",
         "source":               p.source or "Semantic Scholar",
         "doi":                  p.doi or "",
+        "enriched_at":          "",
+        "openalex_refreshed_at": "",
+        "github_stars":         0,
+        "hn_points":            0,
+        "engagement_refreshed_at": "",
+        "author_count":         len(p.authors) if isinstance(p.authors, list) else 0,
         "has_embedding":        has_embedding,
         "vector":               (vector.tolist() if hasattr(vector, "tolist") else vector) if vector is not None else [0.0] * VECTOR_DIM,
     }
@@ -217,9 +297,21 @@ def upsert_papers_batch(table, papers: List[PaperRecord], existing_ids: Optional
             merged = dict(old)
             for key in _COALESCE_FIELDS:
                 merged[key] = new[key] if new[key] not in (None, "", "[]") else old.get(key)
-            merged["citation_count"] = max(int(old.get("citation_count") or 0), new["citation_count"])
+            # citation_count is a point-in-time fact (S2 does revise it downward), so
+            # newest wins -- except a new value of 0 means "this fetch pass doesn't
+            # report citations at all" (e.g. the arXiv scout, which has no citation
+            # data and always sends 0), not "citations dropped to zero". Treat 0 the
+            # same way _COALESCE_FIELDS treats blank strings: never let it overwrite
+            # real data. max_author_citations stays a genuine high-water mark -- it's
+            # backfilled once by Stage 3 from a real 0, so max() is correct there.
+            merged["citation_count"] = new["citation_count"] or int(old.get("citation_count") or 0)
             merged["max_author_citations"] = max(int(old.get("max_author_citations") or 0), new["max_author_citations"])
             merged["year"] = _extract_year(merged["submitted_date"])
+            # Derived from the coalesce-resolved authors field (not new["author_count"]
+            # directly), same reasoning as year/submitted_date above -- a re-fetch with a
+            # blank authors list is already protected by _COALESCE_FIELDS's "[]" check,
+            # so this must follow whatever authors value actually won that resolution.
+            merged["author_count"] = len(json.loads(merged["authors"])) if merged.get("authors") else 0
             content_changed = merged["title"] != old.get("title") or merged["abstract"] != old.get("abstract")
             if content_changed:
                 merged["has_embedding"] = False

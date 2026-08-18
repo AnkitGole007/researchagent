@@ -11,6 +11,7 @@ Run (dev):  uvicorn backend.main:app --reload --port 8000
 import asyncio
 import json
 import pathlib
+from datetime import datetime, timezone
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -49,7 +50,29 @@ def _warm_corpus() -> None:
 @app.get("/api/health")
 def health():
     table = pc.get_lancedb_table()
-    return {"status": "ok", "corpus_ready": table is not None}
+    meta = pc.read_build_meta()
+
+    # F12: table-is-connected used to be the whole health check, so a corpus
+    # that stopped updating 18 days ago still reported "ok" with no way to
+    # tell from the outside -- a user searching a recent date range just saw
+    # an empty result set that looked like a relevance failure.
+    built_at = meta.get("built_at")
+    days_stale = None
+    if built_at:
+        try:
+            built_dt = datetime.fromisoformat(built_at.replace("Z", "+00:00"))
+            days_stale = (datetime.now(timezone.utc) - built_dt).total_seconds() / 86400
+        except ValueError:
+            pass
+
+    return {
+        "status": "ok",
+        "corpus_ready": table is not None,
+        "built_at": built_at,
+        "corpus_size": meta.get("corpus_size"),
+        "embedded_count": meta.get("embedded_count"),
+        "days_stale": round(days_stale, 1) if days_stale is not None else None,
+    }
 
 
 @app.get("/api/stages", response_model=list[Stage])

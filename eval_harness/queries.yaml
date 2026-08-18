@@ -1,0 +1,105 @@
+# eval_harness/queries.yaml
+# Hand-picked research briefs for the eval harness (docs/eval-harness-design.md 3.2).
+# expected_intent matches QIL's 6 intents (query_intelligence.py's Intent Literal) --
+# used to give the relevance judge context, not asserted against QIL's actual output
+# (QIL misclassifying a query is itself something worth seeing in a Phase 1 report,
+# not something to hide by forcing intent here).
+#
+# Covers each intent at least twice, plus tricky-case notes carried over from
+# Phase 2's own informal verification (exact-token, broad-topic, narrow-niche).
+
+queries:
+  - id: novelty-1
+    brief: "What are the latest state-of-the-art approaches to parameter-efficient fine-tuning of large language models?"
+    expected_intent: novelty
+    notes: "adjacent to exact-token (LoRA-family papers should surface)"
+
+  - id: novelty-2
+    brief: "Show me the newest emerging techniques for retrieval-augmented generation."
+    expected_intent: novelty
+    notes: ""
+
+  - id: novelty-3
+    brief: "Cutting-edge methods for training foundation models with less compute."
+    expected_intent: novelty
+    notes: "broad-topic within novelty"
+
+  - id: foundational-1
+    brief: "I'm looking for the seminal papers that established the transformer architecture."
+    expected_intent: foundational
+    notes: "should surface well-known, older, highly-cited work"
+
+  - id: foundational-2
+    brief: "What are the classic, highly influential papers in reinforcement learning?"
+    expected_intent: foundational
+    notes: "broad-topic within foundational"
+
+  - id: foundational-3
+    brief: "Foundational work on convolutional neural networks for image classification."
+    expected_intent: foundational
+    notes: ""
+
+  - id: survey-1
+    brief: "I want a comprehensive survey of graph neural network architectures."
+    expected_intent: survey
+    notes: ""
+
+  - id: survey-2
+    brief: "Give me an overview paper comparing different approaches to few-shot learning."
+    expected_intent: survey
+    notes: ""
+
+  - id: survey-3
+    brief: "A review of benchmark datasets and evaluation methods for question answering."
+    expected_intent: survey
+    notes: ""
+
+  - id: diversity-1
+    brief: "I want a broad, diverse set of papers covering multiple areas of AI safety research."
+    expected_intent: diversity
+    notes: "broad-topic within diversity"
+
+  - id: diversity-2
+    brief: "Show me papers spanning different approaches to multimodal learning -- vision, audio, and text."
+    expected_intent: diversity
+    notes: ""
+
+  - id: specific-1
+    brief: "Papers by Yann LeCun on self-supervised learning published after 2022."
+    expected_intent: specific
+    notes: "named entity (author) + year filter"
+
+  - id: specific-2
+    brief: "Find the GPT-4 technical report and papers that directly build on it."
+    expected_intent: specific
+    notes: "named entity (paper/model name)"
+
+  - id: specific-3
+    brief: "Research from 2023 on the LLaMA family of models."
+    expected_intent: specific
+    notes: "named entity (model family) + year"
+
+  - id: general-1
+    brief: "How can machine learning improve drug discovery?"
+    expected_intent: general
+    notes: ""
+
+  - id: general-2
+    brief: "What research exists on using AI for climate change mitigation?"
+    expected_intent: general
+    notes: ""
+
+  - id: exact-token-lora
+    brief: "LoRA: low-rank adaptation for efficient fine-tuning of large models"
+    expected_intent: specific
+    notes: "exact-token -- validated live in Phase 2 (10/10 top results contained \"LoRA\" literally)"
+
+  - id: narrow-niche-1
+    brief: "LiDAR point cloud registration for autonomous vehicles in adverse weather conditions"
+    expected_intent: specific
+    notes: "narrow-niche -- thin expected result count is itself a valid signal"
+
+  - id: broad-topic-1
+    brief: "deep learning"
+    expected_intent: general
+    notes: "deliberately extremely broad/terse -- tests keyword-heavy retrieval behavior"

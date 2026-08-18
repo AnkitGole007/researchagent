@@ -24,3 +24,6 @@ pylance>=0.30.0
 # FastAPI backend (F-03) — serves backend/pipeline_core.py's pipeline over SSE
 fastapi>=0.110.0
 uvicorn[standard]>=0.29.0
+
+# eval_harness (docs/eval-harness-design.md) — queries.yaml loader
+pyyaml>=6.0

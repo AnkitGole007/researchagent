@@ -48,3 +48,7 @@ data_pipeline/papers.lance/
 data_pipeline/__manifest/
 
 logs/
+
+# eval_harness (docs/eval-harness-design.md) — real judge output, real corpus data
+eval_harness/cache/
+eval_harness/results/

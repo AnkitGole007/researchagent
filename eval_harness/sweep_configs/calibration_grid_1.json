@@ -1,0 +1,50 @@
+[
+    {
+        "label": "baseline (current production)",
+        "weight_fame": 0.30,
+        "weight_paper": 0.45,
+        "weight_utility": 0.25,
+        "frac_zero_gate": 0.97,
+        "fame_decay_days": 60.0
+    },
+    {
+        "label": "fame_decay_365",
+        "weight_fame": 0.30,
+        "weight_paper": 0.45,
+        "weight_utility": 0.25,
+        "frac_zero_gate": 0.97,
+        "fame_decay_days": 365.0
+    },
+    {
+        "label": "fame_decay_730",
+        "weight_fame": 0.30,
+        "weight_paper": 0.45,
+        "weight_utility": 0.25,
+        "frac_zero_gate": 0.97,
+        "fame_decay_days": 730.0
+    },
+    {
+        "label": "utility_heavy",
+        "weight_fame": 0.30,
+        "weight_paper": 0.35,
+        "weight_utility": 0.35,
+        "frac_zero_gate": 0.97,
+        "fame_decay_days": 60.0
+    },
+    {
+        "label": "paper_heavy_fame_light",
+        "weight_fame": 0.20,
+        "weight_paper": 0.55,
+        "weight_utility": 0.25,
+        "frac_zero_gate": 0.97,
+        "fame_decay_days": 60.0
+    },
+    {
+        "label": "stricter_zero_gate",
+        "weight_fame": 0.30,
+        "weight_paper": 0.45,
+        "weight_utility": 0.25,
+        "frac_zero_gate": 0.99,
+        "fame_decay_days": 60.0
+    }
+]

@@ -24,7 +24,7 @@ const STEPS = [
 const MODELS = {
   openai: ["gpt-5.2", "gpt-5", "gpt-5-mini", "gpt-4.1-mini", "gpt-4o-mini", "o1"],
   gemini: ["gemini-3-pro-preview", "gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.5-pro"],
-  groq: ["qwen/qwen3.6-27b", "openai/gpt-oss-20b"],
+  groq: ["qwen/qwen3.8-27b", "openai/gpt-oss-120b"],
   anthropic: ["claude-sonnet-5", "claude-opus-4-8", "claude-haiku-4-5-20251001"],
   openrouter: [],
   ollama_local: [],

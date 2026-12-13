@@ -13,8 +13,8 @@ Converts a raw free-text research brief into six structured outputs:
                         not yet wired into retrieval or ranking (Stage 3)
 
 Provider chain (stops at first success):
-  1. Groq LLM (qwen/qwen3.6-27b, reasoning disabled) — fast, ~900ms, 15k tok/min headroom
-  2. OpenRouter LLM (google/gemma-4-26b-a4b-it:free) — on Groq rate-limit / infra errors
+  1. Groq LLM (qwen/qwen3.8-27b, reasoning disabled) — fast, ~900ms, 15k tok/min headroom
+  2. OpenRouter LLM (nvidia/nemotron-3-ultra-550b-a55b:free) — on Groq rate-limit / infra errors
   3. Ollama Cloud LLM (gemma4:31b-cloud) — on OpenRouter rate-limit / infra errors
   4. Rules-based extractor — zero cost, no network, guaranteed fallback
 
@@ -364,7 +364,7 @@ Rules:
 def _call_groq_llm(
     brief: str,
     api_key: str,
-    model: str = "qwen/qwen3.6-27b",
+    model: str = "qwen/qwen3.8-27b",
 ) -> Tuple[Optional[dict], Optional[str]]:
     """
     Groq API call with structured JSON output.
@@ -476,7 +476,7 @@ def _call_groq_llm(
 def _call_openrouter_llm(
     brief: str,
     api_key: str,
-    model: str = "google/gemma-4-26b-a4b-it:free",
+    model: str = "nvidia/nemotron-3-ultra-550b-a55b:free",
 ) -> Tuple[Optional[dict], Optional[str]]:
     """
     OpenRouter API call via OpenAI-compatible SDK.
@@ -504,7 +504,9 @@ def _call_openrouter_llm(
             client = OpenAI(
                 api_key=api_key,
                 base_url="https://openrouter.ai/api/v1",
-                timeout=5.0,  # free-tier queues can be slow; cap at 5s to protect UX
+                # 5s was set for gemma-4-26b; nemotron-3-ultra:free measured 9.4s
+                # with reasoning off (2026-12-02), so 5s dropped every call to rules.
+                timeout=30.0,
                 default_headers={
                     "HTTP-Referer": "https://researchagent.streamlit.app",
                     "X-Title": "ResearchAgent QIL",
@@ -518,9 +520,13 @@ def _call_openrouter_llm(
                 ],
                 temperature=0.0,
                 max_tokens=900,  # 600 (R8 keyword expansion) + ~300 for 2-5 criteria (v3 Stage 2)
+                # Reasoning models (nemotron-3-ultra) otherwise spend all 900 tokens
+                # thinking and return empty content (finish_reason="length").
+                # Non-reasoning models ignore this field.
+                extra_body={"reasoning": {"enabled": False}},
                 **({"response_format": {"type": "json_object"}} if use_json_mode else {}),
             )
-            raw = resp.choices[0].message.content.strip()
+            raw = (resp.choices[0].message.content or "").strip()
             if raw.startswith("```"):
                 lines = raw.splitlines()
                 raw = "\n".join(
@@ -1127,9 +1133,9 @@ _VALID_QUALITY = {"recent", "influential", "emerging", "classic", "any"}
 def analyse_query(
     brief: str,
     groq_api_key: Optional[str] = None,
-    groq_model: str = "qwen/qwen3.6-27b",
+    groq_model: str = "qwen/qwen3.8-27b",
     openrouter_api_key: Optional[str] = None,
-    openrouter_model: str = "google/gemma-4-26b-a4b-it:free",
+    openrouter_model: str = "nvidia/nemotron-3-ultra-550b-a55b:free",
     ollama_api_key: Optional[str] = None,
     ollama_model: str = "gemma4:31b-cloud",
 ) -> StructuredQuery:
@@ -1137,8 +1143,8 @@ def analyse_query(
     Analyse a raw research brief and return a :class:`StructuredQuery`.
 
     Provider chain (stops at first success):
-      1. Groq LLM (qwen/qwen3.6-27b, reasoning disabled) — fast, ~900ms, 15k tok/min headroom
-      2. OpenRouter (google/gemma-4-26b-a4b-it:free) — triggered on Groq rate-limit / infra errors
+      1. Groq LLM (qwen/qwen3.8-27b, reasoning disabled) — fast, ~900ms, 15k tok/min headroom
+      2. OpenRouter (nvidia/nemotron-3-ultra-550b-a55b:free) — triggered on Groq rate-limit / infra errors
       3. Ollama Cloud (gemma4:31b-cloud) — triggered on OpenRouter rate-limit / infra errors
       4. Rules-based extractor — zero cost, always available
 
@@ -1159,13 +1165,13 @@ def analyse_query(
     groq_api_key : str, optional
         Groq API key. Falls back to GROQ_API_KEY env var.
     groq_model : str
-        Groq model name (default: qwen/qwen3.6-27b). Reasoning is auto-disabled
+        Groq model name (default: qwen/qwen3.8-27b). Reasoning is auto-disabled
         for any "qwen/"-prefixed model — see _call_groq_llm.
     openrouter_api_key : str, optional
         OpenRouter API key. Falls back to OPENROUTER_API_KEY env var.
         Only used when Groq returns a rate-limit or infra error.
     openrouter_model : str
-        OpenRouter model name (default: google/gemma-4-26b-a4b-it:free).
+        OpenRouter model name (default: nvidia/nemotron-3-ultra-550b-a55b:free).
     ollama_api_key : str, optional
         Ollama Cloud API key. Falls back to OLLAMA_API_KEY env var.
         Only used when OpenRouter returns a rate-limit or infra error.

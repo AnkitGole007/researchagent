@@ -271,6 +271,7 @@ class StructuredQuery:
     criteria: List[Criterion] = field(default_factory=list)
     raw_brief: str = ""
     source: str = "rules"
+    is_research_query: bool = True  # False only when the LLM says the brief is not a research request
 
     @property
     def rrf_weight_faiss(self) -> float:
@@ -361,10 +362,17 @@ Rules:
 # LLM backends
 # ---------------------------------------------------------------------------
 
+# Model ids come from env vars, not code, so a retired model is a config change
+# (docs/launch-plan-2026-12.md, guard "Model config"). Read once at import.
+QIL_GROQ_MODEL = os.getenv("QIL_GROQ_MODEL", "qwen/qwen3.8-27b")
+QIL_OPENROUTER_MODEL = os.getenv("QIL_OPENROUTER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free")
+QIL_OLLAMA_MODEL = os.getenv("QIL_OLLAMA_MODEL", "gemma4:31b-cloud")
+
+
 def _call_groq_llm(
     brief: str,
     api_key: str,
-    model: str = "qwen/qwen3.8-27b",
+    model: str = QIL_GROQ_MODEL,
 ) -> Tuple[Optional[dict], Optional[str]]:
     """
     Groq API call with structured JSON output.
@@ -476,7 +484,7 @@ def _call_groq_llm(
 def _call_openrouter_llm(
     brief: str,
     api_key: str,
-    model: str = "nvidia/nemotron-3-ultra-550b-a55b:free",
+    model: str = QIL_OPENROUTER_MODEL,
 ) -> Tuple[Optional[dict], Optional[str]]:
     """
     OpenRouter API call via OpenAI-compatible SDK.
@@ -576,7 +584,7 @@ def _call_openrouter_llm(
 def _call_ollama_llm(
     brief: str,
     api_key: str,
-    model: str = "gemma4:31b-cloud",
+    model: str = QIL_OLLAMA_MODEL,
 ) -> Tuple[Optional[dict], Optional[str]]:
     """
     Ollama Cloud call via the same OpenAI-compatible SDK as OpenRouter, just a
@@ -1133,11 +1141,11 @@ _VALID_QUALITY = {"recent", "influential", "emerging", "classic", "any"}
 def analyse_query(
     brief: str,
     groq_api_key: Optional[str] = None,
-    groq_model: str = "qwen/qwen3.8-27b",
+    groq_model: str = QIL_GROQ_MODEL,
     openrouter_api_key: Optional[str] = None,
-    openrouter_model: str = "nvidia/nemotron-3-ultra-550b-a55b:free",
+    openrouter_model: str = QIL_OPENROUTER_MODEL,
     ollama_api_key: Optional[str] = None,
-    ollama_model: str = "gemma4:31b-cloud",
+    ollama_model: str = QIL_OLLAMA_MODEL,
 ) -> StructuredQuery:
     """
     Analyse a raw research brief and return a :class:`StructuredQuery`.
@@ -1165,13 +1173,13 @@ def analyse_query(
     groq_api_key : str, optional
         Groq API key. Falls back to GROQ_API_KEY env var.
     groq_model : str
-        Groq model name (default: qwen/qwen3.8-27b). Reasoning is auto-disabled
+        Groq model name (default: env QIL_GROQ_MODEL, else qwen/qwen3.8-27b). Reasoning is auto-disabled
         for any "qwen/"-prefixed model — see _call_groq_llm.
     openrouter_api_key : str, optional
         OpenRouter API key. Falls back to OPENROUTER_API_KEY env var.
         Only used when Groq returns a rate-limit or infra error.
     openrouter_model : str
-        OpenRouter model name (default: nvidia/nemotron-3-ultra-550b-a55b:free).
+        OpenRouter model name (default: env QIL_OPENROUTER_MODEL, else nvidia/nemotron-3-ultra-550b-a55b:free).
     ollama_api_key : str, optional
         Ollama Cloud API key. Falls back to OLLAMA_API_KEY env var.
         Only used when OpenRouter returns a rate-limit or infra error.
@@ -1201,6 +1209,7 @@ def analyse_query(
                 criteria=criteria,
                 raw_brief=brief,
                 source=source,
+                is_research_query=raw.get("is_research_query", True) is not False,
             )
         except Exception as e:
             logger.warning("[QIL] StructuredQuery build failed from %s output: %s", source, e)

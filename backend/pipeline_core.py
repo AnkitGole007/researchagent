@@ -347,6 +347,7 @@ class Paper:
     matched_sentences: Optional[List[str]] = None  # full sentences behind semantic_reason's truncated display string
     focus_label: Optional[str] = None
     llm_relevance_score: Optional[float] = None
+    llm_utility: Optional[float] = None  # raw 0-10 ranking-LLM score; None unless an LLM really scored it
     relevance_basis: Optional[str] = None  # "cross_encoder" | "embedding" — which classifier path set llm_relevance_score/focus_label
     venue: Optional[str] = None
     source: Optional[str] = None
@@ -1975,11 +1976,11 @@ def predict_citations_direct(
                 # crashed here with "NoneType * int". Also guards against a
                 # numeric-looking string (e.g. "7"), which would otherwise silently
                 # string-repeat under `*` instead of raising.
-                score_val = parsed.get("score")
                 try:
-                    score_val = float(score_val) if score_val is not None else 5.0
-                except (TypeError, ValueError):
-                    score_val = 5.0
+                    p.llm_utility = float(parsed["score"])
+                except (KeyError, TypeError, ValueError):
+                    pass  # stays None, so a defaulted 5.0 never looks like a real LLM score
+                score_val = p.llm_utility if p.llm_utility is not None else 5.0
                 h_utility = score_val * 10
 
                 if "bullets" in parsed and isinstance(parsed["bullets"], list):

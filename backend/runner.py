@@ -113,7 +113,7 @@ def _predict_citations_with_emit(used_papers, llm_config, quality_modifier, quer
 
 
 def _provider_to_internal(provider: str) -> str:
-    return "free_local" if provider == "free" else provider
+    return "free_local" if provider == "basic" else provider
 
 
 # Default base URL per provider. openrouter/ollama_local/ollama_cloud all speak
@@ -186,6 +186,7 @@ def _to_paper_out(p: "pc.Paper", rank: int, summary: Optional[str]) -> PaperOut:
         evidence=p.matched_sentences or [],
         why=_clean_bullets(p.prediction_explanations),
         summary=summary,
+        llm_utility=p.llm_utility,
     )
 
 
@@ -215,6 +216,7 @@ def _to_query_understanding(sq) -> Optional[QueryUnderstanding]:
         excluded_terms=list(sq.hard_filters.not_terms),
         quality_modifier=sq.quality_modifier,
         source=sq.source,
+        is_research_query=sq.is_research_query,
         date_window=_date_window_label(sq.hard_filters),
         authors=list(sq.hard_filters.authors),
         venues=list(sq.hard_filters.venues),
@@ -432,5 +434,6 @@ def pipeline_events(req):
         "secondary_count": len(secondaries),
         "total_seconds": round(time.perf_counter() - t0, 1),
         "provider": req.provider,
+        "tier": "basic" if req.provider == "basic" else "byok",  # free/premium arrive with L1/L2/L13
         "query_understanding": query_understanding.model_dump() if query_understanding else None,
     }

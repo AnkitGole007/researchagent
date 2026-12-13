@@ -11,9 +11,12 @@ from typing import List, Literal, Optional
 from pydantic import BaseModel, Field
 
 Provider = Literal[
-    "openai", "gemini", "groq", "free",
+    "openai", "gemini", "groq", "basic",
     "anthropic", "openrouter", "ollama_local", "ollama_cloud",
 ]
+# Which launch tier served a search (docs/launch-plan-2026-12.md, "Tiers").
+# Only "basic" and "byok" exist until L1/L2 (free) and L13 (premium) land.
+Tier = Literal["free", "premium", "byok", "basic"]
 DateRange = Literal["Last 3 Days", "Last Week", "Last Month", "Last 3 Months", "Last 2 Years"]
 
 
@@ -23,7 +26,7 @@ class SearchRequest(BaseModel):
     query: str = Field(..., description="The user's research brief / what they're looking for")
     exclude: str = Field("", description="Topics to exclude (the 'NOT looking for' box)")
     date_range: DateRange = Field("Last Month", description="Recency window")
-    provider: Provider = Field("free", description="Reasoning provider")
+    provider: Provider = Field("basic", description="Reasoning provider. \"basic\" = no LLM (rules + CrossEncoder)")
     max_results: int = Field(20, ge=1, le=20, description="How many top-ranked papers to recommend (out of however many classify as relevant); also caps how many get a plain-English summary (at most 10)")
     api_key: Optional[str] = Field(None, description="Provider API key (in-memory only, never persisted)")
     model: Optional[str] = Field(None, description="Chat model id for the chosen provider")
@@ -54,6 +57,9 @@ class PaperOut(BaseModel):
     evidence: List[str] = Field(default_factory=list)  # top matched abstract sentences (docs/asta-ui-comparison-design.md §5)
     why: List[str] = Field(default_factory=list)
     summary: Optional[str] = None  # plain-English summary (LLM providers only, top 10 of max_results only)
+    # Raw 0-10 score the ranking LLM gave this paper; None when no LLM scored it.
+    # `score` above is the Moneyball blend, so the weak-match notice needs this one.
+    llm_utility: Optional[float] = None
 
 
 class CriterionOut(BaseModel):
@@ -75,6 +81,8 @@ class QueryUnderstanding(BaseModel):
     excluded_terms: List[str] = Field(default_factory=list)
     quality_modifier: str = "any"
     source: str = "rules"  # "llm_groq" | "llm_openrouter" | "llm_ollama" | "rules"
+    # False only when the LLM said the brief is not a research request (research gate).
+    is_research_query: bool = True
     # Brief-sourced hard filters (R6/R7). These narrow the LanceDB search, so they
     # must be visible — a filter the user can't see is one they can't correct.
     date_window: Optional[str] = None  # display form, e.g. "2022–2024" / "from 2020"
@@ -109,6 +117,7 @@ class DoneEvent(BaseModel):
     secondary_count: int
     total_seconds: float
     provider: Provider
+    tier: Tier = "basic"
     query_understanding: Optional[QueryUnderstanding] = None
 
 

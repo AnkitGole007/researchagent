@@ -17,7 +17,7 @@ const STEPS = [
 ];
 
 // Chat models offered per provider (mirrors the Streamlit app). The first
-// entry is the default. "free" and "ollama_local" need no key or model.
+// entry is the default. "basic" and "ollama_local" need no key or model.
 // An empty list means "free-text model input" instead of a fixed dropdown --
 // used for catalogs too large (openrouter) or too user-specific (ollama) to
 // hardcode.
@@ -302,7 +302,7 @@ function Rail({
               <option>Last 3 Days</option><option>Last Week</option><option>Last Month</option><option>Last 3 Months</option><option>Last 2 Years</option>
             </select>
             <select value={provider} onChange={e=>changeProvider(e.target.value)} style={{ padding:"6px 8px", borderRadius:7, border:"1px solid var(--line)", fontSize:11, fontFamily:"var(--sans)", background:"var(--cream)", color:"var(--fg)", cursor:"pointer" }}>
-              <option value="free">Free Local</option><option value="openai">OpenAI</option><option value="gemini">Gemini 3</option><option value="groq">Groq</option><option value="anthropic">Anthropic</option><option value="openrouter">OpenRouter</option><option value="ollama_local">Ollama (Local)</option><option value="ollama_cloud">Ollama (Cloud)</option>
+              <option value="basic">Basic (no LLM)</option><option value="openai">OpenAI</option><option value="gemini">Gemini 3</option><option value="groq">Groq</option><option value="anthropic">Anthropic</option><option value="openrouter">OpenRouter</option><option value="ollama_local">Ollama (Local)</option><option value="ollama_cloud">Ollama (Cloud)</option>
             </select>
             <label style={{ display:"flex", alignItems:"center", gap:6, padding:"6px 8px", borderRadius:7, border:"1px solid var(--line)", fontSize:11, fontFamily:"var(--sans)", color:"var(--dim)" }}>
               Results
@@ -311,7 +311,7 @@ function Rail({
               <span style={{ color:"var(--fg)", fontFamily:"var(--mono)", fontWeight:600, minWidth:16, textAlign:"right" }}>{maxResults}</span>
             </label>
           </div>
-          {provider !== "free" && (
+          {provider !== "basic" && (
             <div style={{ display:"flex", flexDirection:"column", gap:6, marginBottom:8 }}>
               {needsKey && (
                 <input value={apiKey} onChange={e=>setApiKey(e.target.value)} type="password" placeholder={`${PROVIDER_LABELS[provider]} API key`}
@@ -426,7 +426,7 @@ export default function App() {
   const [showExclude, setShowExclude] = useState(false);
   const [step, setStep] = useState(0);
   const [stageDetails, setStageDetails] = useState({}); // stage index -> latest live detail string from the backend
-  const [provider, setProvider] = useState("free");
+  const [provider, setProvider] = useState("basic");
   const [apiKey, setApiKey] = useState("");
   const [model, setModel] = useState("");
   const [range, setRange] = useState("Last Month");
@@ -449,12 +449,12 @@ export default function App() {
     fetch("/api/health").then(r => r.json()).then(setHealth).catch(() => {});
   }, []);
 
-  const needsKey = provider !== "free" && provider !== "ollama_local";
+  const needsKey = provider !== "basic" && provider !== "ollama_local";
   const canSearch = q.trim() && (!needsKey || apiKey.trim());
 
   const changeProvider = (next) => {
     setProvider(next);
-    setModel(next === "free" ? "" : (MODELS[next][0] || ""));
+    setModel(next === "basic" ? "" : (MODELS[next][0] || ""));
   };
 
   const search = () => {
@@ -469,7 +469,7 @@ export default function App() {
       {
         query: q, exclude, date_range: range, provider, max_results: maxResults,
         api_key: needsKey ? apiKey : null,
-        model: provider !== "free" ? (model || MODELS[provider][0] || "") : null,
+        model: provider !== "basic" ? (model || MODELS[provider][0] || "") : null,
       },
       {
         onStage: (ev) => {
@@ -773,7 +773,7 @@ export default function App() {
                 <select value={provider} onChange={e=>changeProvider(e.target.value)} style={{
                   padding:"6px 10px", borderRadius:8, border:"1px solid var(--line)",
                   fontSize:12, fontFamily:"var(--sans)", background:"var(--cream)", color:"var(--fg)", cursor:"pointer",
-                }}><option value="free">Free Local</option><option value="openai">OpenAI</option><option value="gemini">Gemini 3</option><option value="groq">Groq</option><option value="anthropic">Anthropic</option><option value="openrouter">OpenRouter</option><option value="ollama_local">Ollama (Local)</option><option value="ollama_cloud">Ollama (Cloud)</option></select>
+                }}><option value="basic">Basic (no LLM)</option><option value="openai">OpenAI</option><option value="gemini">Gemini 3</option><option value="groq">Groq</option><option value="anthropic">Anthropic</option><option value="openrouter">OpenRouter</option><option value="ollama_local">Ollama (Local)</option><option value="ollama_cloud">Ollama (Cloud)</option></select>
                 <label style={{
                   display:"flex", alignItems:"center", gap:7, padding:"6px 10px", borderRadius:8,
                   border:"1px solid var(--line)", fontSize:12, fontFamily:"var(--sans)", color:"var(--dim)",
@@ -801,7 +801,7 @@ export default function App() {
                   Search
                 </button>
               </div>
-              {provider !== "free" && (
+              {provider !== "basic" && (
                 <div style={{ padding:"0 14px 12px", display:"flex", flexDirection:"column", gap:7, animation:"up 0.2s ease" }}>
                   <div style={{ display:"flex", gap:8 }}>
                     {needsKey && (

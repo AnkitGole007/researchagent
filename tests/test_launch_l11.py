@@ -36,8 +36,8 @@ def test_llm_utility_set_from_the_batched_ranking_reply():
     assert out["2000.00000"].llm_utility == 7.0
     assert out["2000.00001"].llm_utility == 0.0
     assert out["2000.00002"].llm_utility == 10.0
-    assert _to_paper_out(out["2000.00000"], rank=1, summary=None).llm_utility == 7.0
-    assert _to_paper_out(_paper(3), rank=4, summary=None).llm_utility is None  # rules path never sets it
+    assert _to_paper_out(out["2000.00000"], rank=1).llm_utility == 7.0
+    assert _to_paper_out(_paper(3), rank=4).llm_utility is None  # rules path never sets it
 
 
 @pytest.mark.parametrize("flag,expected", [(False, False), (True, True), (None, True)])

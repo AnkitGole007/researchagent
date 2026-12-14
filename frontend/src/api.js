@@ -69,3 +69,19 @@ export async function streamSearch(req, { onStage, onDone, onError }) {
     }
   }
 }
+
+// One paper's plain-English summary, made on demand (launch plan L4).
+// Returns { status, summary, model }; summary is null when none could be made.
+export async function fetchSummary(arxiv_id, byok = {}) {
+  try {
+    const resp = await fetch("/api/summary", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ arxiv_id, ...byok }),
+    });
+    const body = resp.ok ? await resp.json() : {};
+    return { status: resp.status, summary: body.summary || null, model: body.model || null };
+  } catch {
+    return { status: 0, summary: null, model: null };
+  }
+}

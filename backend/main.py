@@ -13,14 +13,15 @@ import json
 import pathlib
 from datetime import datetime, timezone
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import pipeline_core as pc
-from .models import SearchRequest, Stage
-from .runner import STAGE_NAMES, pipeline_events
+from . import summaries
+from .models import SearchRequest, Stage, SummaryOut, SummaryRequest
+from .runner import STAGE_NAMES, _make_llm_config, pipeline_events
 
 app = FastAPI(title="Research Agent API", version="0.3.0")
 
@@ -99,6 +100,27 @@ async def search(req: SearchRequest):
         event_stream(), media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+def _client_ip(request: Request) -> str:
+    """Rightmost X-Forwarded-For entry: the one Google's front end appends.
+    The leftmost is whatever the client wrote (launch plan guard "Client IP")."""
+    forwarded = request.headers.get("x-forwarded-for", "")
+    return forwarded.split(",")[-1].strip() or (request.client.host if request.client else "unknown")
+
+
+@app.post("/api/summary", response_model=SummaryOut)
+def summary(req: SummaryRequest, request: Request):
+    """On-demand summary for one paper (launch plan L4). Plain def, so FastAPI
+    runs it in its thread pool and the LLM call never blocks the event loop."""
+    if not summaries.allow(_client_ip(request)):
+        raise HTTPException(429, f"Summary limit reached ({summaries.PER_IP_PER_HOUR} an hour). Try again later.")
+    paper = pc.get_paper(req.arxiv_id)
+    if paper is None:
+        raise HTTPException(404, "Unknown paper id.")
+    user_cfg = _make_llm_config(req) if req.provider != "basic" else None
+    text, model, cached = summaries.summarize(paper, user_cfg)
+    return SummaryOut(arxiv_id=req.arxiv_id, summary=text, model=model, cached=cached)
 
 
 # ---- Static frontend (production) ----

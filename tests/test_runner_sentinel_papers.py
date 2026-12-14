@@ -32,17 +32,17 @@ def test_sort_group_keeps_gated_papers_not_just_too_new():
 
 
 def test_to_paper_out_marks_gated_distinctly_from_too_new():
-    gated = _to_paper_out(_paper("gated", -2.0), rank=1, summary=None)
+    gated = _to_paper_out(_paper("gated", -2.0), rank=1)
     assert gated.gated is True
     assert gated.too_new is False
     assert gated.score == -1.0  # never a raw negative sentinel leaked to the client
 
-    too_new = _to_paper_out(_paper("new", -1.0), rank=1, summary=None)
+    too_new = _to_paper_out(_paper("new", -1.0), rank=1)
     assert too_new.too_new is True
     assert too_new.gated is False
     assert too_new.score == -1.0
 
-    real = _to_paper_out(_paper("real", 42.0), rank=1, summary=None)
+    real = _to_paper_out(_paper("real", 42.0), rank=1)
     assert real.too_new is False
     assert real.gated is False
     assert real.score == 42.0

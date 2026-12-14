@@ -7,7 +7,7 @@ at a time inside a worker thread, so each heavy stage runs off the event loop
 while progress streams to the browser — same pattern as the reference repo's
 runner.py, but the actual pipeline calls and stage shape are re-derived from
 *this* repo's app.py (Query Intelligence -> LanceDB hybrid RRF -> SPECTER2 ->
-CrossEncoder -> highlights -> classify -> Moneyball -> summarize), not copied
+CrossEncoder -> highlights -> classify -> Moneyball), not copied
 from the reference's stale SQLite/BM25 version (see docs/PLAN.md's F-01..F-06
 "Critical mismatch" note).
 
@@ -23,14 +23,14 @@ Stage mapping (to the frontend's 7-step loader — see frontend/src/App.jsx STEP
   3 Precision Rerank   -> CrossEncoder + abstract highlights (Stage 3-4)
   4 Classify           -> scibert_classify_papers (CrossEncoder threshold / heuristic fallback)
   5 Impact Score       -> one batched LLM ranking call + Moneyball, or heuristic (launch plan L2)
-  6 Summarize          -> plain-English summaries for the top N (BYOK only until L4)
+Summaries are not a search stage: backend/summaries.py makes one when a user
+opens a paper (launch plan L4).
 """
 import hashlib
 import logging
 import queue
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Generator, List, Optional, Tuple
 
 from . import pipeline_core as pc
@@ -134,7 +134,7 @@ def _clean_bullets(bullets) -> List[str]:
     return [b.replace("**", "").strip() for b in (bullets or [])]
 
 
-def _to_paper_out(p: "pc.Paper", rank: int, summary: Optional[str]) -> PaperOut:
+def _to_paper_out(p: "pc.Paper", rank: int) -> PaperOut:
     pred = p.predicted_citations
     too_new = pred == -1.0
     gated = pred == -2.0
@@ -158,7 +158,6 @@ def _to_paper_out(p: "pc.Paper", rank: int, summary: Optional[str]) -> PaperOut:
         relevance_basis=(p.relevance_basis if p.relevance_basis == "cross_encoder" else "embedding"),
         evidence=p.matched_sentences or [],
         why=_clean_bullets(p.prediction_explanations),
-        summary=summary,
         llm_utility=p.llm_utility,
     )
 
@@ -248,7 +247,6 @@ STAGE_NAMES = [
     "Precision Rerank",
     "Classify",
     "Impact Score",
-    "Summarize",
 ]
 
 
@@ -373,28 +371,7 @@ def pipeline_events(req):
     ranked = ranked[: req.max_results]
     _log_retrieval_survival(ranked)
 
-    # ---- Stage 6: plain-English summaries for the top N (LLM providers only) ----
-    yield _stage(6, "start", STAGE_NAMES[6])
-    # Summaries stay capped at 10 regardless of max_results (1-20) -- a single,
-    # user-facing "how many results" slider controls both, but summarizing every
-    # returned paper would multiply LLM cost/latency for no readability gain.
-    summary_n = min(req.max_results, 10, len(ranked))
-    summaries: Dict[str, Optional[str]] = {}
-    if is_llm:
-        def _summarize(p: "pc.Paper") -> Tuple[str, Optional[str]]:
-            try:
-                return p.arxiv_id, pc.summarize_paper_plain_english(p, llm_config)
-            except Exception:
-                return p.arxiv_id, None
-
-        # T-69: same serial-per-paper LLM pattern as Stage 5, smaller scale (summary_n <= 10)
-        # — reuses Stage 5's LLM concurrency budget rather than a separate pool.
-        with ThreadPoolExecutor(max_workers=pc.LLM_MAX_CONCURRENCY) as pool:
-            for arxiv_id, summary in pool.map(_summarize, ranked[:summary_n]):
-                summaries[arxiv_id] = summary
-    yield _stage(6, "done", STAGE_NAMES[6], f"Top {summary_n} summarized" if is_llm else "Summaries need your own key for now")
-
-    papers_out = [_to_paper_out(p, i + 1, summaries.get(p.arxiv_id)) for i, p in enumerate(ranked)]
+    papers_out = [_to_paper_out(p, i + 1) for i, p in enumerate(ranked)]
     yield {
         "type": "done",
         "papers": [po.model_dump() for po in papers_out],

@@ -27,7 +27,7 @@ class SearchRequest(BaseModel):
     exclude: str = Field("", description="Topics to exclude (the 'NOT looking for' box)")
     date_range: DateRange = Field("Last Month", description="Recency window")
     provider: Provider = Field("basic", description="Reasoning provider. \"basic\" = no user key: free Groq ranking, else rules + CrossEncoder")
-    max_results: int = Field(20, ge=1, le=20, description="How many top-ranked papers to recommend (out of however many classify as relevant); also caps how many get a plain-English summary (at most 10)")
+    max_results: int = Field(20, ge=1, le=20, description="How many top-ranked papers to recommend (out of however many classify as relevant)")
     api_key: Optional[str] = Field(None, description="Provider API key (in-memory only, never persisted)")
     model: Optional[str] = Field(None, description="Chat model id for the chosen provider")
 
@@ -56,7 +56,6 @@ class PaperOut(BaseModel):
     relevance_basis: Literal["cross_encoder", "embedding"] = "embedding"
     evidence: List[str] = Field(default_factory=list)  # top matched abstract sentences (docs/asta-ui-comparison-design.md §5)
     why: List[str] = Field(default_factory=list)
-    summary: Optional[str] = None  # plain-English summary (LLM providers only, top 10 of max_results only)
     # Raw 0-10 score the ranking LLM gave this paper; None when no LLM scored it.
     # `score` above is the Moneyball blend, so the weak-match notice needs this one.
     llm_utility: Optional[float] = None
@@ -108,6 +107,24 @@ class StageEvent(BaseModel):
     status: Literal["start", "done"]
     name: str
     detail: str = ""
+
+
+class SummaryRequest(BaseModel):
+    """POST /api/summary. Only the id names the paper: the server reads title
+    and abstract from the corpus, so the endpoint cannot summarize arbitrary
+    text (launch plan, "Summaries"). The provider fields are for BYOK only."""
+
+    arxiv_id: str = Field(..., max_length=64, pattern=r"^[A-Za-z0-9.:/_-]+$")
+    provider: Provider = "basic"
+    api_key: Optional[str] = None
+    model: Optional[str] = None
+
+
+class SummaryOut(BaseModel):
+    arxiv_id: str
+    summary: Optional[str] = None  # None when every source failed
+    model: Optional[str] = None
+    cached: bool = False
 
 
 class DoneEvent(BaseModel):

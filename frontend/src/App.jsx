@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { streamSearch } from "./api";
+import { streamSearch, fetchSummary } from "./api";
 
 // Pipeline stages — labels for the loader and the "How it works" panel.
 // (Detail strings are also streamed live from the backend per stage.)
@@ -13,7 +13,6 @@ const STEPS = [
   { n:"4", name:"Precision Rerank", d:"CrossEncoder + highlights", t:"2.5s" },
   { n:"5", name:"Classify", d:"Primary / secondary / off-topic", t:"0.5s" },
   { n:"6", name:"Attention Score", d:"Moneyball cohort-percentile engine", t:"6.0s" },
-  { n:"7", name:"Summarize", d:"Plain English for top N", t:"3.0s" },
 ];
 
 // Chat models offered per provider (mirrors the Streamlit app). The first
@@ -92,9 +91,20 @@ const MoonIcon = () => <svg width="17" height="17" viewBox="0 0 20 20" fill="non
 const MenuIcon = () => <svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M3 6H17M3 10H17M3 14H17" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/></svg>;
 const Ext = () => <svg width="10" height="10" viewBox="0 0 12 12" fill="none" style={{marginLeft:3,opacity:0.4}}><path d="M4.5 1.5H2C1.72 1.5 1.5 1.72 1.5 2V10C1.5 10.28 1.72 10.5 2 10.5H10C10.28 10.5 10.5 10.28 10.5 10V7.5M7 1.5H10.5V5M10.5 1.5L5.5 6.5" stroke="currentColor" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round"/></svg>;
 
-function Card({ p, i }) {
+function Card({ p, i, byok, onSummary }) {
   const [open, setOpen] = useState(false);
   const [showAbstract, setShowAbstract] = useState(false);
+  // Summaries are made on demand when a card opens (launch plan L4).
+  // "idle" | "loading" | "failed" | "limited"; a loaded summary lives on p.summary.
+  const [summaryState, setSummaryState] = useState("idle");
+  useEffect(() => {
+    if (!open || p.summary || summaryState !== "idle") return;
+    setSummaryState("loading");
+    fetchSummary(p.arxiv_id, byok).then((r) => {
+      if (r.summary) onSummary(p.arxiv_id, r.summary, r.model);
+      else setSummaryState(r.status === 429 ? "limited" : "failed");
+    });
+  }, [open]);
   return (
     <div className="result-card" style={{
       padding:"18px 20px", marginBottom:10,
@@ -157,8 +167,17 @@ function Card({ p, i }) {
 
       {open && (
         <div style={{ marginTop:14, paddingTop:14, borderTop:"1px solid var(--line)", animation:"up 0.2s ease" }}>
-          {p.summary && (
-            <p style={{ fontSize:13, lineHeight:1.7, color:"var(--fg)", margin:"0 0 12px", fontWeight:500 }}>{p.summary}</p>
+          {p.summary ? (
+            <>
+              <p style={{ fontSize:13, lineHeight:1.7, color:"var(--fg)", margin:"0 0 4px", fontWeight:500, whiteSpace:"pre-line" }}>{p.summary}</p>
+              <div style={{ fontSize:10, color:"var(--dim)", marginBottom:12 }}>Summary by {p.summary_model}, from the title and abstract only</div>
+            </>
+          ) : summaryState !== "idle" && (
+            <p style={{ fontSize:12, color:"var(--dim)", margin:"0 0 12px" }}>
+              {summaryState === "loading" ? "Writing a plain-English summary…"
+                : summaryState === "limited" ? "Summary limit reached for now. Try again later."
+                : "No summary available for this paper right now."}
+            </p>
           )}
           {p.evidence && p.evidence.length > 0 && (
             <div style={{ marginBottom:12 }}>
@@ -451,6 +470,12 @@ export default function App() {
 
   const needsKey = provider !== "basic" && provider !== "ollama_local";
   const canSearch = q.trim() && (!needsKey || apiKey.trim());
+  // BYOK fields for on-demand summaries; empty for the free path.
+  const byok = provider === "basic" ? {} : {
+    provider, api_key: needsKey ? apiKey : null, model: model || MODELS[provider][0] || "",
+  };
+  const addSummary = (id, summary, summaryModel) =>
+    setPapers(ps => ps.map(x => x.arxiv_id === id ? { ...x, summary, summary_model: summaryModel } : x));
 
   const changeProvider = (next) => {
     setProvider(next);
@@ -899,7 +924,7 @@ export default function App() {
 
                 {/* Scrollable list — the only part of the shell that scrolls; rail and header/footer stay put. */}
                 <div className="results-scroll" style={{ flex:1, minHeight:0, overflowY:"auto", padding:"16px 20px" }}>
-                  {pagedPapers.map((p,i) => <Card key={page*PAGE_SIZE+i} p={p} i={i}/>)}
+                  {pagedPapers.map((p,i) => <Card key={p.arxiv_id} p={p} i={i} byok={byok} onSummary={addSummary}/>)}
 
                   {/*
                   T-65: "How these results were found" panel removed 2026-07-25

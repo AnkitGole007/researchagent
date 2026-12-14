@@ -1,30 +1,15 @@
 """
 tests/test_vertex_free_tier.py
 
-Vertex AI (Gemini 2.5 Flash-Lite) upgrade for the free tier's Stage 5 (Impact
-Score) and Stage 6 (summaries) -- ADC-based, no user API key. Covers:
+Vertex AI config and call path, ADC-based, no user API key. The app's free
+tier stopped using Vertex in launch plan L2; the eval harness judge still does.
+Covers:
   - get_vertex_llm_config: env-var-only config gate (disabled/unconfigured/override)
-  - call_llm's new "vertex_gemini" branch: constructor args, response parsing
-  - runner._vertex_canary_ok: the fallback-to-heuristic gate itself
-  - predict_citations_direct: a vertex_gemini-flavored LLMConfig flows through unchanged
+  - call_llm's "vertex_gemini" branch: constructor args, response parsing
 """
-from datetime import datetime
 from types import SimpleNamespace
 
 from backend import pipeline_core as pc
-
-
-def _make_paper(i: int) -> pc.Paper:
-    return pc.Paper(
-        arxiv_id=f"3000.{i:05d}",
-        title=f"Paper {i}",
-        authors=[],
-        email_domains=[],
-        abstract=f"Abstract for paper {i}.",
-        submitted_date=datetime(2020, 1, 1),
-        pdf_url="",
-        arxiv_url="",
-    )
 
 
 # ─── get_vertex_llm_config ─────────────────────────────────────────────────
@@ -154,48 +139,3 @@ class TestCallLlmVertexBranch:
             assert False, "expected an exception when genai is unavailable"
         except Exception:
             pass
-
-
-# ─── runner._vertex_canary_ok ───────────────────────────────────────────────
-
-class TestVertexCanary:
-    def test_none_config_is_not_ok(self):
-        from backend.runner import _vertex_canary_ok
-        assert _vertex_canary_ok(None) is False
-
-    def test_call_llm_failure_falls_back(self, monkeypatch):
-        from backend.runner import _vertex_canary_ok
-
-        def raising_call_llm(prompt, cfg, label=""):
-            raise RuntimeError("simulated Vertex outage")
-
-        monkeypatch.setattr(pc, "call_llm", raising_call_llm)
-        cfg = pc.LLMConfig(api_key="vertex-adc", model="gemini-2.5-flash-lite", api_base=None, provider="vertex_gemini")
-        assert _vertex_canary_ok(cfg) is False
-
-    def test_call_llm_success_is_ok(self, monkeypatch):
-        from backend.runner import _vertex_canary_ok
-
-        monkeypatch.setattr(pc, "call_llm", lambda prompt, cfg, label="": "OK")
-        cfg = pc.LLMConfig(api_key="vertex-adc", model="gemini-2.5-flash-lite", api_base=None, provider="vertex_gemini")
-        assert _vertex_canary_ok(cfg) is True
-
-
-# ─── predict_citations_direct with a vertex_gemini-flavored config ─────────
-
-def test_predict_citations_direct_accepts_vertex_config(monkeypatch):
-    """Proves the LLMConfig dataclass extension (vertex_project/vertex_location)
-    doesn't break the existing Stage 5 scoring path -- same shape as
-    test_predict_citations_concurrent.py's flaky_call_llm pattern, provider swapped."""
-    papers = [_make_paper(i) for i in range(4)]
-    monkeypatch.setattr(pc, "call_llm", lambda prompt, cfg, label="": "")
-
-    llm_config = pc.LLMConfig(
-        api_key="vertex-adc", model="gemini-2.5-flash-lite", api_base=None,
-        provider="vertex_gemini", vertex_project="b2-research-agent", vertex_location="us-central1",
-    )
-    result = pc.predict_citations_direct(papers, llm_config, quality_modifier="any")
-
-    assert len(result) == 4
-    for p in result:
-        assert p.predicted_citations is not None

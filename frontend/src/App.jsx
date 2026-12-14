@@ -302,7 +302,7 @@ function Rail({
               <option>Last 3 Days</option><option>Last Week</option><option>Last Month</option><option>Last 3 Months</option><option>Last 2 Years</option>
             </select>
             <select value={provider} onChange={e=>changeProvider(e.target.value)} style={{ padding:"6px 8px", borderRadius:7, border:"1px solid var(--line)", fontSize:11, fontFamily:"var(--sans)", background:"var(--cream)", color:"var(--fg)", cursor:"pointer" }}>
-              <option value="basic">Basic (no LLM)</option><option value="openai">OpenAI</option><option value="gemini">Gemini 3</option><option value="groq">Groq</option><option value="anthropic">Anthropic</option><option value="openrouter">OpenRouter</option><option value="ollama_local">Ollama (Local)</option><option value="ollama_cloud">Ollama (Cloud)</option>
+              <option value="basic">Free (no key)</option><option value="openai">OpenAI</option><option value="gemini">Gemini 3</option><option value="groq">Groq</option><option value="anthropic">Anthropic</option><option value="openrouter">OpenRouter</option><option value="ollama_local">Ollama (Local)</option><option value="ollama_cloud">Ollama (Cloud)</option>
             </select>
             <label style={{ display:"flex", alignItems:"center", gap:6, padding:"6px 8px", borderRadius:7, border:"1px solid var(--line)", fontSize:11, fontFamily:"var(--sans)", color:"var(--dim)" }}>
               Results
@@ -773,7 +773,7 @@ export default function App() {
                 <select value={provider} onChange={e=>changeProvider(e.target.value)} style={{
                   padding:"6px 10px", borderRadius:8, border:"1px solid var(--line)",
                   fontSize:12, fontFamily:"var(--sans)", background:"var(--cream)", color:"var(--fg)", cursor:"pointer",
-                }}><option value="basic">Basic (no LLM)</option><option value="openai">OpenAI</option><option value="gemini">Gemini 3</option><option value="groq">Groq</option><option value="anthropic">Anthropic</option><option value="openrouter">OpenRouter</option><option value="ollama_local">Ollama (Local)</option><option value="ollama_cloud">Ollama (Cloud)</option></select>
+                }}><option value="basic">Free (no key)</option><option value="openai">OpenAI</option><option value="gemini">Gemini 3</option><option value="groq">Groq</option><option value="anthropic">Anthropic</option><option value="openrouter">OpenRouter</option><option value="ollama_local">Ollama (Local)</option><option value="ollama_cloud">Ollama (Cloud)</option></select>
                 <label style={{
                   display:"flex", alignItems:"center", gap:7, padding:"6px 10px", borderRadius:8,
                   border:"1px solid var(--line)", fontSize:12, fontFamily:"var(--sans)", color:"var(--dim)",
@@ -879,6 +879,14 @@ export default function App() {
                     <span>{primaryCount} primary, {secondaryCount} secondary</span>
                     <span style={{opacity:0.3}}>·</span>
                     <span>ranked by early attention</span>
+                    {meta?.ranked_by && (
+                      <>
+                        <span style={{opacity:0.3}}>·</span>
+                        <span title="Which model scored how well each paper fits your brief">
+                          {meta.ranked_by === "rules" ? "fit scored by rules (no LLM)" : `fit scored by ${meta.ranked_by}`}
+                        </span>
+                      </>
+                    )}
                     <span style={{ marginLeft:"auto" }}>
                       <button onClick={exportResults} style={{
                         background:"none", border:"1px solid var(--line)", borderRadius:8,

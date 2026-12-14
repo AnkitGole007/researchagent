@@ -22,8 +22,8 @@ Stage mapping (to the frontend's 7-step loader — see frontend/src/App.jsx STEP
   2 Semantic Rerank    -> SPECTER2 / MiniLM fallback (Stage 2)
   3 Precision Rerank   -> CrossEncoder + abstract highlights (Stage 3-4)
   4 Classify           -> scibert_classify_papers (CrossEncoder threshold / heuristic fallback)
-  5 Impact Score        -> Moneyball citation scoring (LLM) or heuristic
-  6 Summarize          -> plain-English summaries for the top N (LLM providers only)
+  5 Impact Score       -> one batched LLM ranking call + Moneyball, or heuristic (launch plan L2)
+  6 Summarize          -> plain-English summaries for the top N (BYOK only until L4)
 """
 import hashlib
 import logging
@@ -98,20 +98,6 @@ def _stream_call(fn, *args, **kwargs) -> Generator[Tuple[str, Any, Optional[str]
     yield ("result", outcome.get("value"), None)
 
 
-def _predict_citations_with_emit(used_papers, llm_config, quality_modifier, query_brief, emit):
-    """Adapts predict_citations_direct's (done, total) on_progress into _stream_call's
-    emit(msg, level) — T-68: without this, Stage 5's concurrent I/O phase ran silently,
-    the UI showing no change for the entire wait. Throttled to every 10th paper + the
-    last one, matching how the two calls per paper compound into progress ticks."""
-    def on_progress(done: int, total: int) -> None:
-        if done == total or done % 10 == 0:
-            emit(f"Impact Score: {done}/{total} papers scored", "info")
-
-    return pc.predict_citations_direct(
-        used_papers, llm_config, query_brief, quality_modifier=quality_modifier, on_progress=on_progress,
-    )
-
-
 def _provider_to_internal(provider: str) -> str:
     return "free_local" if provider == "basic" else provider
 
@@ -142,20 +128,6 @@ def _make_llm_config(req) -> pc.LLMConfig:
     )
 
 
-def _vertex_canary_ok(cfg: Optional["pc.LLMConfig"]) -> bool:
-    """One cheap probe call before Stage 5 -- gates both Stage 5 and Stage 6 to a
-    clean binary (real Vertex path or the exact pre-Vertex heuristic), rather than
-    letting each stage independently half-degrade on a Vertex outage."""
-    if cfg is None:
-        return False
-    try:
-        pc.call_llm("Reply with OK.", cfg, label="vertex_canary")
-        return True
-    except Exception as e:
-        logging.warning("[free-tier] Vertex unavailable (%s) -- heuristic fallback for this request.", e)
-        return False
-
-
 def _clean_bullets(bullets) -> List[str]:
     # Moneyball explanations contain **markdown** bold; strip it for the plain
     # React rendering (emojis kept, same as the reference repo's runner).
@@ -177,7 +149,8 @@ def _to_paper_out(p: "pc.Paper", rank: int, summary: Optional[str]) -> PaperOut:
         abstract=p.abstract,
         arxiv_url=p.arxiv_url,
         pdf_url=p.pdf_url,
-        score=(-1.0 if (too_new or gated) else float(pred or 0.0)),
+        # Whole number for display; ranking already used the unrounded score.
+        score=(-1.0 if (too_new or gated) else float(round(pred or 0.0))),
         too_new=too_new,
         gated=gated,
         focus=(p.focus_label if p.focus_label in ("primary", "secondary", "off-topic") else "off-topic"),
@@ -284,8 +257,6 @@ def pipeline_events(req):
     t0 = time.perf_counter()
     is_llm = req.provider in ("openai", "gemini", "groq", "anthropic", "openrouter", "ollama_local", "ollama_cloud")
     llm_config = _make_llm_config(req)
-    vertex_stage5_cfg = None if is_llm else pc.get_vertex_llm_config("stage5")
-    vertex_stage6_cfg = None if is_llm else pc.get_vertex_llm_config("stage6")
 
     brief = (req.query or "").strip()
     not_text = (req.exclude or "").strip()
@@ -368,26 +339,25 @@ def pipeline_events(req):
     # Cap the Stage 5/6 *scoring* pool at MIN_FOR_PREDICTION regardless of the
     # user's requested max_results (1-20) -- classification can hand back well
     # over 100 papers, and scoring all of them just to show <=20 wastes real
-    # LLM/Vertex cost for no benefit. req.max_results itself is applied after
+    # LLM cost for no benefit. req.max_results itself is applied after
     # scoring (see `ranked = ranked[: req.max_results]` below), so the final N
     # is always the true top-N by real Moneyball score, not a pre-scoring
     # guess -- this pool is already best-first-sorted, so slicing keeps the
     # strongest candidates.
     used_papers = used_papers[: pc.MIN_FOR_PREDICTION]
 
-    # ---- Stage 5: Moneyball impact scoring ----
+    # ---- Stage 5: batched LLM ranking + Moneyball (launch plan L2) ----
+    # One call for the whole pool. BYOK first (scores with bullets); on any
+    # failure, or with no user key, the free Groq chain (scores only); when
+    # both Groq models fail, rules ranking. ranked_by names whichever ran.
     yield _stage(5, "start", STAGE_NAMES[5])
-    use_vertex = (not is_llm) and _vertex_canary_ok(vertex_stage5_cfg)
-    if is_llm or use_vertex:
-        quality_modifier = cached_sq.quality_modifier if cached_sq else "any"
-        cfg_for_stage5 = llm_config if is_llm else vertex_stage5_cfg
-        for kind, payload, _level in _stream_call(
-            _predict_citations_with_emit, used_papers, cfg_for_stage5, quality_modifier, query_brief,
-        ):
-            if kind == "msg":
-                yield _stage(5, "start", STAGE_NAMES[5], payload)
-            elif kind == "result":
-                used_papers = payload
+    quality_modifier = cached_sq.quality_modifier if cached_sq else "any"
+    reply = pc.rank_byok(used_papers, query_brief, llm_config) if is_llm else None
+    ranked_by = llm_config.model if reply is not None else "rules"
+    if reply is None:
+        reply, ranked_by = pc.rank_free(used_papers, query_brief, pc._get_secret("GROQ_API_KEY"))
+    if reply is not None:
+        used_papers = pc.predict_citations_direct(used_papers, reply, quality_modifier)
     else:
         used_papers = pc.assign_heuristic_citations_free(used_papers)
 
@@ -410,12 +380,10 @@ def pipeline_events(req):
     # returned paper would multiply LLM cost/latency for no readability gain.
     summary_n = min(req.max_results, 10, len(ranked))
     summaries: Dict[str, Optional[str]] = {}
-    if is_llm or use_vertex:
-        cfg_for_stage6 = llm_config if is_llm else vertex_stage6_cfg
-
+    if is_llm:
         def _summarize(p: "pc.Paper") -> Tuple[str, Optional[str]]:
             try:
-                return p.arxiv_id, pc.summarize_paper_plain_english(p, cfg_for_stage6)
+                return p.arxiv_id, pc.summarize_paper_plain_english(p, llm_config)
             except Exception:
                 return p.arxiv_id, None
 
@@ -424,7 +392,7 @@ def pipeline_events(req):
         with ThreadPoolExecutor(max_workers=pc.LLM_MAX_CONCURRENCY) as pool:
             for arxiv_id, summary in pool.map(_summarize, ranked[:summary_n]):
                 summaries[arxiv_id] = summary
-    yield _stage(6, "done", STAGE_NAMES[6], f"Top {summary_n} summarized" if (is_llm or use_vertex) else "Heuristic mode — no summaries")
+    yield _stage(6, "done", STAGE_NAMES[6], f"Top {summary_n} summarized" if is_llm else "Summaries need your own key for now")
 
     papers_out = [_to_paper_out(p, i + 1, summaries.get(p.arxiv_id)) for i, p in enumerate(ranked)]
     yield {
@@ -434,6 +402,9 @@ def pipeline_events(req):
         "secondary_count": len(secondaries),
         "total_seconds": round(time.perf_counter() - t0, 1),
         "provider": req.provider,
-        "tier": "basic" if req.provider == "basic" else "byok",  # free/premium arrive with L1/L2/L13
+        # tier = what the user is on; ranked_by = what actually ranked (a BYOK
+        # search can fall back to free Groq or rules). premium arrives with L13.
+        "tier": "byok" if is_llm else ("basic" if ranked_by == "rules" else "free"),
+        "ranked_by": ranked_by,
         "query_understanding": query_understanding.model_dump() if query_understanding else None,
     }

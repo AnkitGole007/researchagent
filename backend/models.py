@@ -15,7 +15,7 @@ Provider = Literal[
     "anthropic", "openrouter", "ollama_local", "ollama_cloud",
 ]
 # Which launch tier served a search (docs/launch-plan-2026-12.md, "Tiers").
-# Only "basic" and "byok" exist until L1/L2 (free) and L13 (premium) land.
+# "premium" arrives with L13.
 Tier = Literal["free", "premium", "byok", "basic"]
 DateRange = Literal["Last 3 Days", "Last Week", "Last Month", "Last 3 Months", "Last 2 Years"]
 
@@ -26,7 +26,7 @@ class SearchRequest(BaseModel):
     query: str = Field(..., description="The user's research brief / what they're looking for")
     exclude: str = Field("", description="Topics to exclude (the 'NOT looking for' box)")
     date_range: DateRange = Field("Last Month", description="Recency window")
-    provider: Provider = Field("basic", description="Reasoning provider. \"basic\" = no LLM (rules + CrossEncoder)")
+    provider: Provider = Field("basic", description="Reasoning provider. \"basic\" = no user key: free Groq ranking, else rules + CrossEncoder")
     max_results: int = Field(20, ge=1, le=20, description="How many top-ranked papers to recommend (out of however many classify as relevant); also caps how many get a plain-English summary (at most 10)")
     api_key: Optional[str] = Field(None, description="Provider API key (in-memory only, never persisted)")
     model: Optional[str] = Field(None, description="Chat model id for the chosen provider")
@@ -118,6 +118,7 @@ class DoneEvent(BaseModel):
     total_seconds: float
     provider: Provider
     tier: Tier = "basic"
+    ranked_by: str = Field("rules", description="Model id that ranked the papers, or \"rules\" for the no-LLM heuristic")
     query_understanding: Optional[QueryUnderstanding] = None
 
 

@@ -29,24 +29,15 @@ def test_provider_basic_is_default_and_free_is_gone():
         SearchRequest(query="x", provider="free")
 
 
-def test_llm_utility_set_only_when_llm_really_scored(monkeypatch):
-    replies = {
-        "Paper 0": '{"score": 7, "bullets": ["a", "b"]}',
-        "Paper 1": '{"score": null, "bullets": ["a", "b"]}',  # defaulted to 5.0 for the blend
-        "Paper 2": "",  # provider failed or no LLM
-    }
-
-    def fake_call_llm(prompt, llm_config, label=""):
-        return next(v for k, v in replies.items() if k in prompt)
-
-    monkeypatch.setattr(pc, "call_llm", fake_call_llm)
-    cfg = pc.LLMConfig(api_key="k", model="m", api_base=None, provider="openai")
-    out = {p.arxiv_id: p for p in pc.predict_citations_direct([_paper(i) for i in range(3)], cfg, quality_modifier="any")}
+def test_llm_utility_set_from_the_batched_ranking_reply():
+    reply = [(7, ["a", "b"]), (0, None), (10, None)]
+    out = {p.arxiv_id: p for p in pc.predict_citations_direct([_paper(i) for i in range(3)], reply, quality_modifier="any")}
 
     assert out["2000.00000"].llm_utility == 7.0
-    assert out["2000.00001"].llm_utility is None
-    assert out["2000.00002"].llm_utility is None
+    assert out["2000.00001"].llm_utility == 0.0
+    assert out["2000.00002"].llm_utility == 10.0
     assert _to_paper_out(out["2000.00000"], rank=1, summary=None).llm_utility == 7.0
+    assert _to_paper_out(_paper(3), rank=4, summary=None).llm_utility is None  # rules path never sets it
 
 
 @pytest.mark.parametrize("flag,expected", [(False, False), (True, True), (None, True)])

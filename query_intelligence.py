@@ -391,8 +391,30 @@ def _call_groq_llm(
     model: str = QIL_GROQ_MODEL,
     wait_on_429: bool = False,
 ) -> Tuple[Optional[dict], Optional[str]]:
+    """QIL's Groq call. 600 output tokens fit qwen with reasoning off (launch
+    plan L1); gpt-oss keeps 900 until 600 is tested (its output reached 489)."""
+    return groq_json_call(
+        _LLM_PROMPT_TEMPLATE.format(brief=brief[:3000]),
+        api_key,
+        model,
+        max_tokens=600 if model.startswith("qwen/") else 900,
+        wait_on_429=wait_on_429,
+        system=_LLM_SYSTEM,
+    )
+
+
+def groq_json_call(
+    prompt: str,
+    api_key: str,
+    model: str,
+    max_tokens: int,
+    wait_on_429: bool = False,
+    system: Optional[str] = None,
+    tag: str = "QIL",
+) -> Tuple[Optional[dict], Optional[str]]:
     """
-    Groq API call with structured JSON output.
+    Groq API call with structured JSON output. Shared by QIL and the batched
+    ranking call (backend/pipeline_core.py rank_free).
 
     wait_on_429: on a 429 whose retry-after is at most _RETRY_AFTER_CAP_S,
     sleep that long and try once more. Only the first tier sets it.
@@ -401,7 +423,7 @@ def _call_groq_llm(
     -------
     (parsed_dict, None)     on success
     (None, error_type)      on failure: "rate_limit" | "infra" | "parse" | "other".
-    analyse_query moves to the next tier on every error type; the label is for logs.
+    Callers move to the next tier on every error type; the label is for logs.
     """
     try:
         from groq import (  # type: ignore
@@ -413,13 +435,14 @@ def _call_groq_llm(
             APIStatusError,
         )
     except ImportError:
-        logger.debug("[QIL][Groq] groq package not installed — skip Groq path")
+        logger.debug("[%s][Groq] groq package not installed — skip Groq path", tag)
         return None, "other"
 
-    prompt = _LLM_PROMPT_TEMPLATE.format(brief=brief[:3000])
     use_json_mode = True  # dropped on a 400 — see APIStatusError handler below
+    messages = ([{"role": "system", "content": system}] if system else []) + [
+        {"role": "user", "content": prompt}
+    ]
 
-    max_tokens = 900  # 600 (R8 keyword expansion) + ~300 for 2-5 criteria (v3 Stage 2)
     for attempt in range(2):
         try:
             # max_retries=0: the SDK would otherwise retry 429s itself (twice,
@@ -440,13 +463,9 @@ def _call_groq_llm(
                 # mid-thought, zero JSON. Other Groq models reject this param outright
                 # (400 "not supported with this model"), so it's gated to qwen only.
                 extra_kwargs["reasoning_effort"] = "none"
-                max_tokens = 600  # launch plan L1: qwen with reasoning off fits in 600
             resp = client.chat.completions.create(
                 model=model,
-                messages=[
-                    {"role": "system", "content": _LLM_SYSTEM},
-                    {"role": "user",   "content": prompt},
-                ],
+                messages=messages,
                 temperature=0.0,
                 max_tokens=max_tokens,
                 **extra_kwargs,
@@ -460,27 +479,27 @@ def _call_groq_llm(
             return json.loads(raw), None
 
         except json.JSONDecodeError as e:
-            logger.warning("[QIL][Groq] %s JSON parse error (attempt %d): %s", model, attempt + 1, e)
+            logger.warning("[%s][Groq] %s JSON parse error (attempt %d): %s", tag, model, attempt + 1, e)
             return None, "parse"  # same model at temperature 0 won't improve — next tier
 
         except RateLimitError as e:
             wait = _retry_after_seconds(e)
             if wait_on_429 and attempt == 0 and wait is not None and wait <= _RETRY_AFTER_CAP_S:
-                logger.info("[QIL][Groq] %s 429, waiting %.1f s once (retry-after)", model, wait)
+                logger.info("[%s][Groq] %s 429, waiting %.1f s once (retry-after)", tag, model, wait)
                 time.sleep(wait)
                 continue
-            logger.warning("[QIL][Groq] %s rate limit (429, retry-after=%s)", model, wait)
+            logger.warning("[%s][Groq] %s rate limit (429, retry-after=%s)", tag, model, wait)
             return None, "rate_limit"
 
         except (APIConnectionError, APITimeoutError) as e:
-            logger.warning("[QIL][Groq] Connection/timeout (attempt %d): %s", attempt + 1, e)
+            logger.warning("[%s][Groq] Connection/timeout (attempt %d): %s", tag, attempt + 1, e)
             if attempt == 0:
                 time.sleep(1)
                 continue
             return None, "infra"
 
         except InternalServerError as e:
-            logger.warning("[QIL][Groq] Internal server error (attempt %d): %s", attempt + 1, e)
+            logger.warning("[%s][Groq] Internal server error (attempt %d): %s", tag, attempt + 1, e)
             if attempt == 0:
                 time.sleep(1)
                 continue
@@ -488,20 +507,20 @@ def _call_groq_llm(
 
         except APIStatusError as e:
             if e.status_code >= 500:
-                logger.warning("[QIL][Groq] 5xx %d (attempt %d): %s", e.status_code, attempt + 1, e)
+                logger.warning("[%s][Groq] 5xx %d (attempt %d): %s", tag, e.status_code, attempt + 1, e)
                 if attempt == 0:
                     time.sleep(1)
                     continue
                 return None, "infra"
             if e.status_code == 400 and use_json_mode:
-                logger.warning("[QIL][Groq] 400 with JSON mode — retrying without it: %s", e)
+                logger.warning("[%s][Groq] 400 with JSON mode — retrying without it: %s", tag, e)
                 use_json_mode = False
                 continue
-            logger.warning("[QIL][Groq] API error %d: %s", e.status_code, e)
+            logger.warning("[%s][Groq] API error %d: %s", tag, e.status_code, e)
             return None, "other"
 
         except Exception as e:
-            logger.warning("[QIL][Groq] Unexpected error (attempt %d): %s", attempt + 1, e)
+            logger.warning("[%s][Groq] Unexpected error (attempt %d): %s", tag, attempt + 1, e)
             if attempt == 0:
                 time.sleep(1)
                 continue

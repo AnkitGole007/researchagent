@@ -7,7 +7,7 @@ Tests cover:
   - LLM path: JSON parsing guard + schema validation gate
   - analyse_query() public API: returns StructuredQuery with correct shape
   - YAKE keyword floor: bm25_keywords ≥ 5 after both paths
-  - Multi-provider chain: source field values "llm_groq" | "llm_openrouter" | "llm_ollama" | "rules"
+  - Multi-provider chain: source field values "llm_groq" | "llm_openrouter" | "rules"
   - Backward-compat: empty brief returns safe StructuredQuery
 """
 import os
@@ -446,7 +446,6 @@ class TestYakeFloor:
         extractable terms — YAKE is statistical, so a very short brief can't."""
         monkeypatch.delenv("GROQ_API_KEY", raising=False)
         monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-        monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
         brief = "Transformers attention mechanisms NLP tasks 2024."
         sq = analyse_query(brief, groq_api_key=None, openrouter_api_key=None)
         assert len(sq.bm25_keywords) >= _YAKE_FLOOR
@@ -455,7 +454,6 @@ class TestYakeFloor:
         """YAKE supplements without adding exact duplicates."""
         monkeypatch.delenv("GROQ_API_KEY", raising=False)
         monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-        monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
         brief = "Contrastive self-supervised learning for vision-language models like CLIP."
         sq = analyse_query(brief, groq_api_key=None, openrouter_api_key=None)
         lower_kws = [k.lower() for k in sq.bm25_keywords]
@@ -467,7 +465,7 @@ class TestYakeFloor:
 class TestSynonymExpansion:
     def _fake_groq(self, keywords):
         """Stand in for a Groq response carrying `keywords` as bm25_keywords."""
-        return lambda brief, api_key, model: (
+        return lambda brief, api_key, model, **_: (
             {
                 "intent": "general",
                 "semantic_query": "expanded statement",
@@ -543,7 +541,7 @@ class TestSynonymExpansion:
 
     def test_llm_date_range_is_dropped_when_the_brief_has_no_time_wording(self, monkeypatch):
         """Live bug: "diffusion models for text generation" came back with from=2020."""
-        monkeypatch.setattr(qi, "_call_groq_llm", lambda brief, api_key, model: (
+        monkeypatch.setattr(qi, "_call_groq_llm", lambda brief, api_key, model, **_: (
             {
                 "intent": "general", "semantic_query": "s", "bm25_keywords": ["diffusion"],
                 "hard_filters": {"date_range": {"from": "2020", "to": None}},
@@ -557,7 +555,7 @@ class TestSynonymExpansion:
 
     def test_llm_date_range_survives_natural_language_time_wording(self, monkeypatch):
         """"post-ChatGPT era" has no parseable year — this is what the LLM path is for."""
-        monkeypatch.setattr(qi, "_call_groq_llm", lambda brief, api_key, model: (
+        monkeypatch.setattr(qi, "_call_groq_llm", lambda brief, api_key, model, **_: (
             {
                 "intent": "general", "semantic_query": "s", "bm25_keywords": ["alignment"],
                 "hard_filters": {"date_range": {"from": "2023", "to": None}},
@@ -570,7 +568,7 @@ class TestSynonymExpansion:
 
     def test_author_floor_fills_what_the_llm_missed(self, monkeypatch):
         """Live bug: the same "by Hinton" brief gave authors=["Hinton"] one run, [] the next."""
-        monkeypatch.setattr(qi, "_call_groq_llm", lambda brief, api_key, model: (
+        monkeypatch.setattr(qi, "_call_groq_llm", lambda brief, api_key, model, **_: (
             {
                 "intent": "specific", "semantic_query": "s", "bm25_keywords": ["diffusion"],
                 "hard_filters": {"authors": [], "venues": ["NeurIPS"]},
@@ -586,7 +584,7 @@ class TestSynonymExpansion:
 
     def test_ungrounded_entities_are_dropped(self, monkeypatch):
         """An invented author becomes a hard LIKE filter — it must not survive."""
-        monkeypatch.setattr(qi, "_call_groq_llm", lambda brief, api_key, model: (
+        monkeypatch.setattr(qi, "_call_groq_llm", lambda brief, api_key, model, **_: (
             {
                 "intent": "general", "semantic_query": "s", "bm25_keywords": ["diffusion"],
                 "hard_filters": {"authors": ["Schmidhuber"], "venues": ["ICML"]},
@@ -601,7 +599,7 @@ class TestSynonymExpansion:
     def test_quality_modifier_needs_support_in_the_brief(self, monkeypatch):
         """Live bug: a query with no recency wording came back "recent" -> year >= 2023."""
         def _fake(modifier):
-            return lambda brief, api_key, model: (
+            return lambda brief, api_key, model, **_: (
                 {
                     "intent": "general", "semantic_query": "s", "bm25_keywords": ["diffusion"],
                     "hard_filters": {}, "quality_modifier": modifier,
@@ -619,7 +617,7 @@ class TestSynonymExpansion:
 
     def test_supported_quality_modifier_is_kept(self, monkeypatch):
         def _fake(modifier):
-            return lambda brief, api_key, model: (
+            return lambda brief, api_key, model, **_: (
                 {
                     "intent": "general", "semantic_query": "s", "bm25_keywords": ["diffusion"],
                     "hard_filters": {}, "quality_modifier": modifier,
@@ -638,7 +636,6 @@ class TestSynonymExpansion:
         """No regression: YAKE-only path still works when no key is present."""
         monkeypatch.delenv("GROQ_API_KEY", raising=False)
         monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-        monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
         sq = analyse_query(
             "Contrastive self-supervised learning for vision-language models.",
             groq_api_key=None,
@@ -652,7 +649,7 @@ class TestSynonymExpansion:
 
 def _fake_llm(intent="general", keywords=None, semantic_query="s", criteria=None):
     """Stand in for a Groq response with controlled intent/keywords/semantic_query/criteria."""
-    return lambda brief, api_key, model: (
+    return lambda brief, api_key, model, **_: (
         {
             "intent": intent,
             "semantic_query": semantic_query,
@@ -905,7 +902,6 @@ class TestAnalyseQuery:
     def test_no_api_key_uses_rules(self, monkeypatch):
         monkeypatch.delenv("GROQ_API_KEY", raising=False)
         monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-        monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
         sq = analyse_query(
             "I am looking for papers on RLHF and instruction tuning.",
             groq_api_key=None,
@@ -927,62 +923,14 @@ class TestAnalyseQuery:
     def test_source_values_are_valid(self, monkeypatch):
         monkeypatch.delenv("GROQ_API_KEY", raising=False)
         monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-        monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
         sq = analyse_query("Diffusion models for image synthesis.", groq_api_key=None, openrouter_api_key=None)
-        assert sq.source in {"llm_groq", "llm_openrouter", "llm_ollama", "rules"}
-
-    def test_escalates_to_ollama_on_openrouter_rate_limit(self, monkeypatch):
-        """Ollama Cloud is an alternate fallback tier, one step past OpenRouter —
-        only reached once OpenRouter itself is degraded, same relationship
-        OpenRouter has with Groq."""
-        monkeypatch.setattr(qi, "_call_groq_llm", lambda brief, api_key, model: (None, "rate_limit"))
-        monkeypatch.setattr(qi, "_call_openrouter_llm", lambda brief, api_key, model: (None, "rate_limit"))
-        monkeypatch.setattr(qi, "_call_ollama_llm", _fake_llm(keywords=["diffusion models"]))
-        sq = analyse_query(
-            "diffusion models for text generation",
-            groq_api_key="fake-key",
-            openrouter_api_key="fake-key",
-            ollama_api_key="fake-key",
-        )
-        assert sq.source == "llm_ollama"
-
-    def test_openrouter_parse_error_skips_ollama_falls_to_rules(self, monkeypatch):
-        """Mirrors Groq's own parse-error handling: a parse failure means 'this
-        model's output was bad', not 'the provider is degraded' — escalating
-        further wouldn't help, so it should go straight to rules, same as a
-        Groq parse error skips OpenRouter entirely."""
-        def _boom(brief, api_key, model):
-            raise AssertionError("Ollama should not be called on an OpenRouter parse error")
-
-        monkeypatch.setattr(qi, "_call_groq_llm", lambda brief, api_key, model: (None, "rate_limit"))
-        monkeypatch.setattr(qi, "_call_openrouter_llm", lambda brief, api_key, model: (None, "parse"))
-        monkeypatch.setattr(qi, "_call_ollama_llm", _boom)
-        sq = analyse_query(
-            "diffusion models for text generation",
-            groq_api_key="fake-key",
-            openrouter_api_key="fake-key",
-            ollama_api_key="fake-key",
-        )
-        assert sq.source == "rules"
-
-    def test_ollama_failure_falls_to_rules(self, monkeypatch):
-        monkeypatch.setattr(qi, "_call_groq_llm", lambda brief, api_key, model: (None, "rate_limit"))
-        monkeypatch.setattr(qi, "_call_openrouter_llm", lambda brief, api_key, model: (None, "rate_limit"))
-        monkeypatch.setattr(qi, "_call_ollama_llm", lambda brief, api_key, model: (None, "other"))
-        sq = analyse_query(
-            "diffusion models for text generation",
-            groq_api_key="fake-key",
-            openrouter_api_key="fake-key",
-            ollama_api_key="fake-key",
-        )
-        assert sq.source == "rules"
+        assert sq.source in {"llm_groq", "llm_openrouter", "rules"}
 
     def test_rules_path_never_produces_criteria(self, monkeypatch):
         """Criteria decomposition needs genuine language understanding a
         deterministic fallback can't provide — no criteria beats fake ones."""
         monkeypatch.delenv("GROQ_API_KEY", raising=False)
         monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-        monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
         sq = analyse_query("diffusion models", groq_api_key=None, openrouter_api_key=None)
         assert sq.source == "rules"
         assert sq.criteria == []
@@ -1019,7 +967,7 @@ class TestAnalyseQuery:
 
     def test_criteria_field_absent_from_llm_response_is_safe(self, monkeypatch):
         """An 8B model may omit the key entirely — must not raise."""
-        monkeypatch.setattr(qi, "_call_groq_llm", lambda brief, api_key, model: (
+        monkeypatch.setattr(qi, "_call_groq_llm", lambda brief, api_key, model, **_: (
             {
                 "intent": "general", "semantic_query": "s", "bm25_keywords": ["x"],
                 "hard_filters": {}, "quality_modifier": "any",

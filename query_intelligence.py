@@ -12,13 +12,14 @@ Converts a raw free-text research brief into six structured outputs:
   6. criteria        → 0-5 relevance criteria, display-only (QIL v3 Stage 2) —
                         not yet wired into retrieval or ranking (Stage 3)
 
-Provider chain (stops at first success):
-  1. Groq LLM (qwen/qwen3.8-27b, reasoning disabled) — fast, ~900ms, 15k tok/min headroom
-  2. OpenRouter LLM (nvidia/nemotron-3-ultra-550b-a55b:free) — on Groq rate-limit / infra errors
-  3. Ollama Cloud LLM (gemma4:31b-cloud) — on OpenRouter rate-limit / infra errors
+Provider chain (stops at first success, any failure moves to the next tier):
+  1. Groq qwen/qwen3.8-27b, reasoning off. One wait on a short (<=10 s) 429 retry-after.
+  2. Groq openai/gpt-oss-120b, reasoning_effort low, reasoning hidden
+  3. OpenRouter deepseek/deepseek-v4.1-flash, data_collection deny
   4. Rules-based extractor — zero cost, no network, guaranteed fallback
+Order decided 2026-12-13, docs/launch-plan-2026-12.md (Decisions, item 4).
 
-All three LLM legs request `response_format={"type": "json_object"}` and drop it
+All LLM legs request `response_format={"type": "json_object"}` and drop it
 on a 400 so a model that doesn't support JSON mode still gets one free-text attempt.
 
 YAKE keyword floor: tops a thin LLM keyword list up to _YAKE_FLOOR terms.
@@ -261,7 +262,7 @@ class StructuredQuery:
     raw_brief : str
         Original unmodified brief for logging / debug.
     source : str
-        "llm_groq" | "llm_openrouter" | "llm_ollama" | "rules" — indicates which path produced this object.
+        "llm_groq" | "llm_openrouter" | "rules" — indicates which path produced this object.
     """
     intent: Intent = "general"
     semantic_query: str = ""
@@ -324,10 +325,13 @@ Return JSON:
                     "date_range": {{"from": null, "to": null}}}},
   "quality_modifier": "<one of: recent|influential|emerging|classic|any>",
   "criteria": [{{"name": "<short label>", "definition": "<one testable sentence>",
-                "strength": "<must|should>"}}]
+                "strength": "<must|should>"}}],
+  "is_research_query": <true|false>
 }}
 
 Rules:
+- is_research_query: true when the brief names a topic, question or problem the
+  user wants scholarly papers about, in any field. false otherwise
 - novelty: wants new/recent/emerging work
 - foundational: wants seminal/classic/influential work
 - survey: wants overviews/comparisons/reviews
@@ -365,28 +369,39 @@ Rules:
 # Model ids come from env vars, not code, so a retired model is a config change
 # (docs/launch-plan-2026-12.md, guard "Model config"). Read once at import.
 QIL_GROQ_MODEL = os.getenv("QIL_GROQ_MODEL", "qwen/qwen3.8-27b")
-QIL_OPENROUTER_MODEL = os.getenv("QIL_OPENROUTER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free")
-QIL_OLLAMA_MODEL = os.getenv("QIL_OLLAMA_MODEL", "gemma4:31b-cloud")
+QIL_GROQ_FALLBACK_MODEL = os.getenv("QIL_GROQ_FALLBACK_MODEL", "openai/gpt-oss-120b")
+QIL_OPENROUTER_MODEL = os.getenv("QIL_OPENROUTER_MODEL", "deepseek/deepseek-v4.1-flash")
+
+# Longest Groq retry-after worth one wait. A per-minute 429 clears in seconds;
+# a per-day one says minutes to hours, so waiting would only add latency.
+_RETRY_AFTER_CAP_S = 10.0
+
+
+def _retry_after_seconds(err: Exception) -> Optional[float]:
+    """Seconds from a 429's retry-after header, or None when absent/unreadable."""
+    try:
+        return float(err.response.headers.get("retry-after"))  # type: ignore[attr-defined]
+    except (AttributeError, TypeError, ValueError):
+        return None
 
 
 def _call_groq_llm(
     brief: str,
     api_key: str,
     model: str = QIL_GROQ_MODEL,
+    wait_on_429: bool = False,
 ) -> Tuple[Optional[dict], Optional[str]]:
     """
     Groq API call with structured JSON output.
 
+    wait_on_429: on a 429 whose retry-after is at most _RETRY_AFTER_CAP_S,
+    sleep that long and try once more. Only the first tier sets it.
+
     Returns
     -------
     (parsed_dict, None)     on success
-    (None, error_type)      on failure
-
-    error_type values:
-      "rate_limit" — HTTP 429          → caller should escalate to OpenRouter
-      "infra"      — timeout/5xx       → caller should escalate to OpenRouter
-      "parse"      — bad JSON output   → caller should fall to rules
-      "other"      — unexpected error  → caller should fall to rules
+    (None, error_type)      on failure: "rate_limit" | "infra" | "parse" | "other".
+    analyse_query moves to the next tier on every error type; the label is for logs.
     """
     try:
         from groq import (  # type: ignore
@@ -404,19 +419,28 @@ def _call_groq_llm(
     prompt = _LLM_PROMPT_TEMPLATE.format(brief=brief[:3000])
     use_json_mode = True  # dropped on a 400 — see APIStatusError handler below
 
+    max_tokens = 900  # 600 (R8 keyword expansion) + ~300 for 2-5 criteria (v3 Stage 2)
     for attempt in range(2):
         try:
-            client = Groq(api_key=api_key)
+            # max_retries=0: the SDK would otherwise retry 429s itself (twice,
+            # honouring retry-after), hiding the wait this function controls.
+            client = Groq(api_key=api_key, timeout=20.0, max_retries=0)
             extra_kwargs = {}
             if use_json_mode:
                 extra_kwargs["response_format"] = {"type": "json_object"}
-            if model.startswith("qwen/"):
+            if model.startswith("openai/gpt-oss"):
+                # Settings tested 2026-12-10 on 39 queries, 42/42 valid
+                # (docs/launch-plan-2026-12.md, query understanding fallback run).
+                extra_kwargs["reasoning_effort"] = "low"
+                extra_kwargs["extra_body"] = {"include_reasoning": False}
+            elif model.startswith("qwen/"):
                 # qwen3.6 emits a <think> block straight into `content` and burns
                 # the whole max_tokens budget on it unless reasoning is disabled —
                 # confirmed live: finish_reason="length" at max_tokens=2000, still
                 # mid-thought, zero JSON. Other Groq models reject this param outright
                 # (400 "not supported with this model"), so it's gated to qwen only.
                 extra_kwargs["reasoning_effort"] = "none"
+                max_tokens = 600  # launch plan L1: qwen with reasoning off fits in 600
             resp = client.chat.completions.create(
                 model=model,
                 messages=[
@@ -424,10 +448,10 @@ def _call_groq_llm(
                     {"role": "user",   "content": prompt},
                 ],
                 temperature=0.0,
-                max_tokens=900,  # 600 (R8 keyword expansion) + ~300 for 2-5 criteria (v3 Stage 2)
+                max_tokens=max_tokens,
                 **extra_kwargs,
             )
-            raw = resp.choices[0].message.content.strip()
+            raw = (resp.choices[0].message.content or "").strip()
             if raw.startswith("```"):
                 lines = raw.splitlines()
                 raw = "\n".join(
@@ -436,11 +460,16 @@ def _call_groq_llm(
             return json.loads(raw), None
 
         except json.JSONDecodeError as e:
-            logger.warning("[QIL][Groq] JSON parse error (attempt %d): %s", attempt + 1, e)
-            return None, "parse"  # same model won't improve — go to rules
+            logger.warning("[QIL][Groq] %s JSON parse error (attempt %d): %s", model, attempt + 1, e)
+            return None, "parse"  # same model at temperature 0 won't improve — next tier
 
         except RateLimitError as e:
-            logger.warning("[QIL][Groq] Rate limit (429): %s", e)
+            wait = _retry_after_seconds(e)
+            if wait_on_429 and attempt == 0 and wait is not None and wait <= _RETRY_AFTER_CAP_S:
+                logger.info("[QIL][Groq] %s 429, waiting %.1f s once (retry-after)", model, wait)
+                time.sleep(wait)
+                continue
+            logger.warning("[QIL][Groq] %s rate limit (429, retry-after=%s)", model, wait)
             return None, "rate_limit"
 
         except (APIConnectionError, APITimeoutError) as e:
@@ -487,8 +516,10 @@ def _call_openrouter_llm(
     model: str = QIL_OPENROUTER_MODEL,
 ) -> Tuple[Optional[dict], Optional[str]]:
     """
-    OpenRouter API call via OpenAI-compatible SDK.
-    Triggered only on Groq rate-limit or infra errors — never on parse errors.
+    OpenRouter API call via OpenAI-compatible SDK. Last LLM tier, reached after
+    both Groq tiers fail for any reason. Every request sends
+    provider.data_collection = "deny", so OpenRouter only routes to providers
+    that do not store or train on the prompt.
 
     Returns same (dict | None, error_type | None) contract as _call_groq_llm.
     """
@@ -512,9 +543,10 @@ def _call_openrouter_llm(
             client = OpenAI(
                 api_key=api_key,
                 base_url="https://openrouter.ai/api/v1",
-                # 5s was set for gemma-4-26b; nemotron-3-ultra:free measured 9.4s
-                # with reasoning off (2026-12-02), so 5s dropped every call to rules.
+                # DeepSeek V4.1 Flash QIL: median 4.0 s, max 13.9 s over 40 calls
+                # (2026-12-10 test run).
                 timeout=30.0,
+                max_retries=0,  # the loop below owns retries
                 default_headers={
                     "HTTP-Referer": "https://researchagent.streamlit.app",
                     "X-Title": "ResearchAgent QIL",
@@ -528,10 +560,13 @@ def _call_openrouter_llm(
                 ],
                 temperature=0.0,
                 max_tokens=900,  # 600 (R8 keyword expansion) + ~300 for 2-5 criteria (v3 Stage 2)
-                # Reasoning models (nemotron-3-ultra) otherwise spend all 900 tokens
-                # thinking and return empty content (finish_reason="length").
-                # Non-reasoning models ignore this field.
-                extra_body={"reasoning": {"enabled": False}},
+                # Reasoning models otherwise spend all 900 tokens thinking and
+                # return empty content (finish_reason="length"). Non-reasoning
+                # models ignore this field.
+                extra_body={
+                    "reasoning": {"enabled": False},
+                    "provider": {"data_collection": "deny"},
+                },
                 **({"response_format": {"type": "json_object"}} if use_json_mode else {}),
             )
             raw = (resp.choices[0].message.content or "").strip()
@@ -573,97 +608,6 @@ def _call_openrouter_llm(
 
         except Exception as e:
             logger.warning("[QIL][OpenRouter] Unexpected error (attempt %d): %s", attempt + 1, e)
-            if attempt == 0:
-                time.sleep(1)
-                continue
-            return None, "other"
-
-    return None, "other"
-
-
-def _call_ollama_llm(
-    brief: str,
-    api_key: str,
-    model: str = QIL_OLLAMA_MODEL,
-) -> Tuple[Optional[dict], Optional[str]]:
-    """
-    Ollama Cloud call via the same OpenAI-compatible SDK as OpenRouter, just a
-    different base_url — Ollama Cloud speaks the same chat-completions API.
-    Third and last LLM tier: reached only on OpenRouter rate_limit/infra.
-
-    Returns same (dict | None, error_type | None) contract as _call_groq_llm.
-    """
-    try:
-        from openai import (  # type: ignore
-            OpenAI,
-            RateLimitError,
-            APIConnectionError,
-            APITimeoutError,
-            APIStatusError,
-        )
-    except ImportError:
-        logger.debug("[QIL][Ollama] openai package not installed — skip Ollama path")
-        return None, "other"
-
-    prompt = _LLM_PROMPT_TEMPLATE.format(brief=brief[:3000])
-    use_json_mode = True  # dropped on a 400 — see APIStatusError handler below
-
-    for attempt in range(2):
-        try:
-            client = OpenAI(
-                api_key=api_key,
-                base_url="https://ollama.com/v1",
-                timeout=8.0,  # cloud-hosted, ~2-3s observed — headroom over OpenRouter's 5s
-            )
-            resp = client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": _LLM_SYSTEM},
-                    {"role": "user",   "content": prompt},
-                ],
-                temperature=0.0,
-                max_tokens=900,  # 600 (R8 keyword expansion) + ~300 for 2-5 criteria (v3 Stage 2)
-                **({"response_format": {"type": "json_object"}} if use_json_mode else {}),
-            )
-            raw = resp.choices[0].message.content.strip()
-            if raw.startswith("```"):
-                lines = raw.splitlines()
-                raw = "\n".join(
-                    l for l in lines if not l.strip().startswith("```")
-                ).strip()
-            return json.loads(raw), None
-
-        except json.JSONDecodeError as e:
-            logger.warning("[QIL][Ollama] JSON parse error (attempt %d): %s", attempt + 1, e)
-            return None, "parse"
-
-        except RateLimitError as e:
-            logger.warning("[QIL][Ollama] Rate limit: %s", e)
-            return None, "rate_limit"
-
-        except (APIConnectionError, APITimeoutError) as e:
-            logger.warning("[QIL][Ollama] Connection/timeout (attempt %d): %s", attempt + 1, e)
-            if attempt == 0:
-                time.sleep(1)
-                continue
-            return None, "infra"
-
-        except APIStatusError as e:
-            if e.status_code >= 500:
-                logger.warning("[QIL][Ollama] 5xx %d (attempt %d): %s", e.status_code, attempt + 1, e)
-                if attempt == 0:
-                    time.sleep(1)
-                    continue
-                return None, "infra"
-            if e.status_code == 400 and use_json_mode:
-                logger.warning("[QIL][Ollama] 400 with JSON mode — retrying without it: %s", e)
-                use_json_mode = False
-                continue
-            logger.warning("[QIL][Ollama] API error %d: %s", e.status_code, e)
-            return None, "other"
-
-        except Exception as e:
-            logger.warning("[QIL][Ollama] Unexpected error (attempt %d): %s", attempt + 1, e)
             if attempt == 0:
                 time.sleep(1)
                 continue
@@ -1144,25 +1088,14 @@ def analyse_query(
     groq_model: str = QIL_GROQ_MODEL,
     openrouter_api_key: Optional[str] = None,
     openrouter_model: str = QIL_OPENROUTER_MODEL,
-    ollama_api_key: Optional[str] = None,
-    ollama_model: str = QIL_OLLAMA_MODEL,
+    groq_fallback_model: str = QIL_GROQ_FALLBACK_MODEL,
 ) -> StructuredQuery:
     """
     Analyse a raw research brief and return a :class:`StructuredQuery`.
 
-    Provider chain (stops at first success):
-      1. Groq LLM (qwen/qwen3.8-27b, reasoning disabled) — fast, ~900ms, 15k tok/min headroom
-      2. OpenRouter (nvidia/nemotron-3-ultra-550b-a55b:free) — triggered on Groq rate-limit / infra errors
-      3. Ollama Cloud (gemma4:31b-cloud) — triggered on OpenRouter rate-limit / infra errors
-      4. Rules-based extractor — zero cost, always available
-
-    Ollama Cloud is an alternate fallback tier, not a replacement for OpenRouter:
-    it's only reached if OpenRouter itself is degraded, mirroring how OpenRouter
-    is only reached if Groq is degraded. See docs/ollama-cloud-models-comparison.md
-    for why this specific model — it was the only Ollama Cloud candidate that beat
-    the current OpenRouter fallback on both latency (~2.3s vs 9-16s) and semantic
-    similarity in that comparison, and is accessible on Ollama's free tier (unlike
-    qwen3.5, which is Pro-subscription-gated).
+    Provider chain: see the module docstring. Every failure (429, timeout,
+    bad JSON, unusable JSON, any API error) moves to the next tier, since a
+    retry of the same model at temperature 0 repeats the same output.
 
     YAKE floor applied after every LLM path: tops bm25_keywords up to _YAKE_FLOOR.
 
@@ -1177,14 +1110,10 @@ def analyse_query(
         for any "qwen/"-prefixed model — see _call_groq_llm.
     openrouter_api_key : str, optional
         OpenRouter API key. Falls back to OPENROUTER_API_KEY env var.
-        Only used when Groq returns a rate-limit or infra error.
     openrouter_model : str
-        OpenRouter model name (default: env QIL_OPENROUTER_MODEL, else nvidia/nemotron-3-ultra-550b-a55b:free).
-    ollama_api_key : str, optional
-        Ollama Cloud API key. Falls back to OLLAMA_API_KEY env var.
-        Only used when OpenRouter returns a rate-limit or infra error.
-    ollama_model : str
-        Ollama Cloud model name (default: gemma4:31b-cloud).
+        OpenRouter model name (default: env QIL_OPENROUTER_MODEL, else deepseek/deepseek-v4.1-flash).
+    groq_fallback_model : str
+        Second Groq tier (default: env QIL_GROQ_FALLBACK_MODEL, else openai/gpt-oss-120b).
     """
     if not brief or not brief.strip():
         logger.debug("[QIL] Empty brief — returning empty StructuredQuery")
@@ -1426,61 +1355,32 @@ def analyse_query(
                     break
         return sq
 
-    # ── Groq path ─────────────────────────────────────────────────────────────
+    # ── LLM tiers ─────────────────────────────────────────────────────────────
+    # ponytail: no spend check on the DeepSeek tier yet. The overflow budget
+    # ($0.35/day) arrives with L12's Firestore counters. Until then the
+    # OpenRouter key limit is the only cap.
     groq_key = (groq_api_key or os.getenv("GROQ_API_KEY", "")).strip()
-    _try_openrouter = True  # no Groq key at all -> still try OpenRouter directly
-    if groq_key:
-        raw, err = _call_groq_llm(brief, groq_key, groq_model)
-        if raw is not None:
-            sq = _build_sq_from_llm(raw, source="llm_groq")
-            if sq is not None:
-                sq = _apply_floors(sq)
-                elapsed = (time.perf_counter() - t0) * 1000
-                logger.info("[QIL] Groq: intent=%s quality=%s keywords=%s (%.0f ms)",
-                            sq.intent, sq.quality_modifier, sq.bm25_keywords[:3], elapsed)
-                return sq
-        # Only escalate on rate_limit/infra — a parse/other error means this
-        # model's own output was bad, not that the provider is degraded, so
-        # retrying a different provider is unlikely to be the fix that matters.
-        _try_openrouter = err in ("rate_limit", "infra")
-        if _try_openrouter:
-            logger.info("[QIL] Groq %s — escalating to OpenRouter", err)
-
-    # ── OpenRouter path ────────────────────────────────────────────────────────
-    # Only reached on Groq rate_limit / infra. Not triggered on parse errors.
     or_key = (openrouter_api_key or os.getenv("OPENROUTER_API_KEY", "")).strip()
-    _try_ollama = True  # no OpenRouter key at all -> still try Ollama Cloud directly
-    if _try_openrouter and or_key:
-        raw, err = _call_openrouter_llm(brief, or_key, openrouter_model)
-        if raw is not None:
-            sq = _build_sq_from_llm(raw, source="llm_openrouter")
-            if sq is not None:
-                sq = _apply_floors(sq)
-                elapsed = (time.perf_counter() - t0) * 1000
-                logger.info("[QIL] OpenRouter: intent=%s quality=%s keywords=%s (%.0f ms)",
-                            sq.intent, sq.quality_modifier, sq.bm25_keywords[:3], elapsed)
-                return sq
-        _try_ollama = err in ("rate_limit", "infra")
-        if _try_ollama:
-            logger.info("[QIL] OpenRouter %s — escalating to Ollama Cloud", err)
-    elif not _try_openrouter:
-        _try_ollama = False  # Groq failed with parse/other -> go straight to rules
+    tiers = []
+    if groq_key:
+        tiers.append(("llm_groq", groq_model,
+                      lambda: _call_groq_llm(brief, groq_key, groq_model, wait_on_429=True)))
+        tiers.append(("llm_groq", groq_fallback_model,
+                      lambda: _call_groq_llm(brief, groq_key, groq_fallback_model)))
+    if or_key:
+        tiers.append(("llm_openrouter", openrouter_model,
+                      lambda: _call_openrouter_llm(brief, or_key, openrouter_model)))
 
-    # ── Ollama Cloud path ──────────────────────────────────────────────────────
-    # Alternate fallback tier, only reached on OpenRouter rate_limit / infra —
-    # not a replacement for OpenRouter, same escalation-only relationship
-    # OpenRouter has with Groq. See docs/ollama-cloud-models-comparison.md.
-    ollama_key = (ollama_api_key or os.getenv("OLLAMA_API_KEY", "")).strip()
-    if _try_ollama and ollama_key:
-        raw, err = _call_ollama_llm(brief, ollama_key, ollama_model)
-        if raw is not None:
-            sq = _build_sq_from_llm(raw, source="llm_ollama")
-            if sq is not None:
-                sq = _apply_floors(sq)
-                elapsed = (time.perf_counter() - t0) * 1000
-                logger.info("[QIL] Ollama: intent=%s quality=%s keywords=%s (%.0f ms)",
-                            sq.intent, sq.quality_modifier, sq.bm25_keywords[:3], elapsed)
-                return sq
+    for source, model, call in tiers:
+        raw, err = call()
+        sq = _build_sq_from_llm(raw, source=source) if isinstance(raw, dict) else None
+        if sq is not None:
+            sq = _apply_floors(sq)
+            elapsed = (time.perf_counter() - t0) * 1000
+            logger.info("[QIL] %s: intent=%s quality=%s keywords=%s (%.0f ms)",
+                        model, sq.intent, sq.quality_modifier, sq.bm25_keywords[:3], elapsed)
+            return sq
+        logger.info("[QIL] %s failed (%s), trying next tier", model, err or "unusable JSON")
 
     # ── Rules fallback ─────────────────────────────────────────────────────────
     sq = _rules_based_analyse(brief)

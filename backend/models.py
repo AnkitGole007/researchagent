@@ -80,7 +80,7 @@ class QueryUnderstanding(BaseModel):
     search_terms: List[str] = Field(default_factory=list)
     excluded_terms: List[str] = Field(default_factory=list)
     quality_modifier: str = "any"
-    source: str = "rules"  # "llm_groq" | "llm_openrouter" | "llm_ollama" | "rules"
+    source: str = "rules"  # "llm_groq" | "llm_openrouter" | "rules"
     # False only when the LLM said the brief is not a research request (research gate).
     is_research_query: bool = True
     # Brief-sourced hard filters (R6/R7). These narrow the LanceDB search, so they

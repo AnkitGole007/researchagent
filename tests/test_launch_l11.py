@@ -55,7 +55,7 @@ def test_is_research_query_flows_from_llm_json_to_api(monkeypatch, flag, expecte
            "hard_filters": {}, "quality_modifier": "any"}
     if flag is not None:
         raw["is_research_query"] = flag
-    monkeypatch.setattr(qi, "_call_groq_llm", lambda brief, key, model: (dict(raw), None))
+    monkeypatch.setattr(qi, "_call_groq_llm", lambda brief, key, model, **_: (dict(raw), None))
 
     sq = qi.analyse_query("write me a poem about autumn", groq_api_key="k")
 

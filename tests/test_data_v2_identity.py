@@ -1,0 +1,186 @@
+"""Data layer v2 identity rules, survivorship and parsers
+(docs/data-layer-v2-design.md, section 6, task D2-04)."""
+import xml.etree.ElementTree as ET
+
+from data_pipeline.v2.records import Candidate, Resolver, canonical, norm_id, uuid7
+from data_pipeline.v2.sources import abstract_from_inverted, openalex_to_candidate, parse_arxiv_record
+
+
+def _c(source="openalex", ids=None, title="Speculative Decoding at Scale", family="Liu", year="2026-03-02", **kw):
+    return Candidate(source=source, ids=ids or {}, title=title,
+                     authors=[{"name": f"X {family}", "family": family}], pub_date=year, **kw)
+
+
+def test_arxiv_doi_counts_as_arxiv_id_and_versions_drop():
+    c = _c(ids={"doi": "https://doi.org/10.48550/arXiv.2603.01234"})
+    assert c.ids["arxiv"] == "2603.01234"
+    assert norm_id("arxiv", "arXiv:2603.01234v3") == "2603.01234"
+
+
+def test_shared_identifier_is_the_same_paper():
+    r = Resolver()
+    a = r.resolve(_c("arxiv", {"arxiv": "2603.01234v1"}, abstract="from arxiv"))
+    b = r.resolve(_c("openalex", {"openalex": "https://openalex.org/W1", "doi": "10.48550/arxiv.2603.01234"}))
+    assert a == b and r.stats["match_id"] == 1
+
+
+def test_title_author_year_match_without_ids():
+    r = Resolver()
+    a = r.resolve(_c("arxiv", {"arxiv": "2603.00001"}, title="Speculative Decoding: at Scale!"))
+    b = r.resolve(_c("openalex", {"openalex": "W2"}, title="speculative decoding at scale", year="2027-01-05"))
+    assert a == b and r.stats["match_title_author_year"] == 1
+
+
+def test_same_title_other_author_goes_to_review_not_merge():
+    r = Resolver()
+    a = r.resolve(_c("arxiv", {"arxiv": "2603.00001"}))
+    b = r.resolve(_c("openalex", {"openalex": "W3"}, family="Smith"))
+    assert a != b and len(r.review) == 1
+
+
+def test_same_title_two_years_apart_is_a_new_work():
+    r = Resolver()
+    assert r.resolve(_c(ids={"openalex": "W4"})) != r.resolve(_c(ids={"openalex": "W5"}, year="2028-01-01"))
+
+
+def test_identifier_bridging_two_works_merges_into_the_older():
+    r = Resolver()
+    older = r.resolve(_c("arxiv", {"arxiv": "2603.00002"}, title="A"))
+    newer = r.resolve(_c("openalex", {"doi": "10.1/x"}, title="B"))
+    assert older < newer
+    bridged = r.resolve(_c("s2", {"arxiv": "2603.00002", "doi": "10.1/x"}, title="C"))
+    assert bridged == older and newer not in r.works and len(r.works[older]) == 3
+    assert r.resolve(_c("s2", {"doi": "10.1/x"}, title="D")) == older and r.final(newer) == older
+
+
+def test_survivorship_prefers_arxiv_text_publisher_doi_and_openalex_authors():
+    arx = _c("arxiv", {"arxiv": "2603.00003", "doi": "10.48550/arxiv.2603.00003"}, title="Arxiv Title",
+             abstract="arxiv abstract", year="2026-03-01", arxiv_categories=["cs.CL", "cs.LG"],
+             abstract_license="http://creativecommons.org/licenses/by/4.0/")
+    oa = Candidate(source="openalex", ids={"openalex": "W9", "doi": "10.1145/123", "arxiv": "2603.00003"},
+                   title="OpenAlex Title", abstract="openalex abstract", pub_date="2026-05-20",
+                   authors=[{"name": "Ann Liu", "openalex_author_id": "A1"}], venue="ACL", work_type="article")
+    row = canonical("w", [oa, arx], "2026-12-16")
+    assert row["title"] == "Arxiv Title" and row["abstract"] == "arxiv abstract" and row["abstract_source"] == "arxiv"
+    assert row["pub_date"] == "2026-03-01" and row["doi"] == "10.1145/123" and row["arxiv_id"] == "2603.00003"
+    assert row["venue"] == "ACL" and row["venue_source"] == "openalex" and row["arxiv_categories"] == ["cs.CL", "cs.LG"]
+    assert '"openalex_author_id": "A1"' in row["authors"] and row["author_count"] == 1
+    assert row["abstract_license"].startswith("http://creativecommons.org")
+
+
+def test_uuid7_sorts_by_time():
+    import time
+    a = uuid7()
+    time.sleep(0.002)
+    assert a < uuid7() and a[14] == "7"
+
+
+ARXIV_XML = """<record xmlns="http://www.openarchives.org/OAI/2.0/"><header><identifier>oai:arXiv.org:2603.01234</identifier></header>
+<metadata><arXiv xmlns="http://arxiv.org/OAI/arXiv/"><id>2603.01234</id><created>2026-03-04</created>
+<authors><author><keyname>Liu</keyname><forenames>Ann</forenames></author><author><keyname>Wu</keyname><forenames>Bo</forenames></author></authors>
+<title>Fast   speculative
+ decoding</title><categories>cs.CL cs.LG</categories><doi>10.1145/999</doi>
+<license>http://creativecommons.org/licenses/by/4.0/</license><abstract>  We make decoding fast.
+</abstract></arXiv></metadata></record>"""
+
+
+def test_parse_arxiv_record():
+    c = parse_arxiv_record(ET.fromstring(ARXIV_XML))
+    assert c.ids == {"arxiv": "2603.01234", "doi": "10.1145/999"}
+    assert c.title == "Fast speculative decoding" and c.abstract == "We make decoding fast."
+    assert c.pub_date == "2026-03-04" and c.arxiv_categories == ["cs.CL", "cs.LG"] and c.first_author_norm == "liu"
+
+
+def test_parse_deleted_arxiv_record_is_skipped():
+    xml = '<record xmlns="http://www.openarchives.org/OAI/2.0/"><header status="deleted"/></record>'
+    assert parse_arxiv_record(ET.fromstring(xml)) is None
+
+
+def test_openalex_candidate_takes_arxiv_id_from_location_and_rebuilds_abstract():
+    w = {"id": "https://openalex.org/W7", "doi": "https://doi.org/10.1/abc", "display_name": "T",
+         "publication_date": "2026-03-09", "type": "article", "cited_by_count": 4,
+         "abstract_inverted_index": {"hello": [0, 2], "world": [1]},
+         "authorships": [{"author": {"id": "https://openalex.org/A5", "display_name": "Ann Liu"}}],
+         "locations": [{"source": {"id": "https://openalex.org/S4306400194"}, "landing_page_url": "https://arxiv.org/abs/2603.07777v2"}],
+         "primary_location": {"source": {"id": "https://openalex.org/S1", "display_name": "NeurIPS"}},
+         "primary_topic": {"subfield": {"display_name": "Artificial Intelligence"}}}
+    c = openalex_to_candidate(w)
+    assert c.ids == {"openalex": "w7", "doi": "10.1/abc", "arxiv": "2603.07777"}
+    assert c.abstract == "hello world hello" and c.venue == "NeurIPS" and c.authors[0]["openalex_author_id"] == "A5"
+    assert abstract_from_inverted(None) == ""
+
+
+def test_non_latin_titles_keep_their_letters_and_accents_fold():
+    from data_pipeline.v2.records import norm_text
+    assert norm_text("Gödel's Proof: Revisited!") == "godel s proof revisited"
+    assert norm_text("机器人与AI的统一递归学习理论") != "ai" and norm_text("Підхід до AI") == "підхід до ai"
+
+
+def test_short_titles_and_missing_authors_never_match_on_title():
+    r = Resolver()
+    a = r.resolve(_c(ids={"openalex": "W10"}, title="Editorial"))
+    assert r.resolve(_c(ids={"openalex": "W11"}, title="Editorial")) != a
+    b = r.resolve(Candidate(source="openalex", ids={"openalex": "W12"}, title="Robust learning for graph data", pub_date="2026-03-01"))
+    assert r.resolve(Candidate(source="openalex", ids={"openalex": "W13"}, title="Robust learning for graph data", pub_date="2026-03-01")) != b
+
+
+def test_openalex_blocked_source_is_flagged_by_primary_location():
+    from data_pipeline.v2.records import is_blocked
+    w = {"id": "W1", "display_name": "T", "primary_location": {"source": {"id": "https://openalex.org/S4306400562"}}}
+    assert is_blocked(openalex_to_candidate(w).venue_id)
+    w["primary_location"]["source"]["id"] = "https://openalex.org/S196734849"  # Scientific Reports
+    assert not is_blocked(openalex_to_candidate(w).venue_id)
+    assert not is_blocked(openalex_to_candidate({"id": "W2", "display_name": "T"}).venue_id)
+
+
+def test_gate_admits_conference_papers_with_their_venue():
+    from data_pipeline.v2.pipeline import OA_FILTER
+    assert "type:article|preprint|conference-paper," in OA_FILTER
+    w = {"id": "W9", "display_name": "T", "type": "conference-paper",
+         "primary_location": {"source": {"id": "https://openalex.org/S4363608774", "display_name": "AAAI", "type": "conference"}}}
+    c = openalex_to_candidate(w)
+    assert c.work_type == "conference-paper" and c.venue == "AAAI" and c.venue_id == "S4363608774"
+
+
+def test_venue_rule_admits_arxiv_dblp_and_core_and_cuts_the_rest():
+    from data_pipeline.v2.records import venue_rule
+    dblp = {"doi": {"10.1/in-dblp": "conf/aaai/X26"}, "title": {"a paper dblp knows by title": "conf/wacv/Y26"}}
+    oa = lambda wid, venue, **kw: Candidate(source="openalex", ids={"openalex": wid, **kw.pop("ids", {})},
+                                            title=kw.pop("title", f"some paper called {wid}"), venue_id=venue, **kw)
+    works = {
+        "w1": [oa("W1", "S9", ids={"arxiv": "2603.00001"})],          # on arXiv, venue unknown to DBLP
+        "w2": [oa("W2", "S1", ids={"doi": "10.1/in-dblp"})],          # found by DOI
+        "w3": [oa("W3", "S2", title="A paper DBLP knows by title")],  # found by title
+        "w4": [oa("W4", "S1")],                                       # not found, but its venue is (1 of 2)
+        "w5": [oa("W5", "S3", venue_core=True)],                      # core journal
+        "w6": [oa("W6", "S4")],                                       # regional meeting: cut
+        "w7": [oa("W7", "")],                                         # no venue, nothing known: cut
+    }
+    assert venue_rule(works, dblp) == {"w1": "arxiv", "w2": "dblp", "w3": "dblp", "w4": "dblp",
+                                       "w5": "core", "w6": "cut", "w7": "cut"}
+
+
+def test_openalex_core_flag_is_parsed():
+    w = {"id": "W1", "display_name": "T", "primary_location": {"source": {"id": "https://openalex.org/S1", "is_core": True}}}
+    assert openalex_to_candidate(w).venue_core
+    assert not openalex_to_candidate({"id": "W2", "display_name": "T"}).venue_core
+
+
+def test_dblp_index_reads_records_sharing_a_line_skips_corr_and_refuses_old_dumps(tmp_path):
+    import gzip, os, time
+    import pytest
+    from data_pipeline.v2.sources import dblp_index
+    xml = ('<?xml version="1.0" encoding="ISO-8859-1"?>\n<dblp>\n'
+           '<inproceedings key="conf/aaai/Liu26">\n<title>G&ouml;del Meets <i>Transformers</i>.</title>\n<year>2026</year>\n'
+           '<ee>https://doi.org/10.1609/AAAI.V40I1.1</ee>\n</inproceedings><article key="journals/corr/abs-2603-1">\n'
+           '<title>Mirror of arXiv.</title>\n<year>2026</year>\n<ee>https://doi.org/10.48550/arXiv.2603.1</ee>\n'
+           '</article><article key="journals/tpami/Old20">\n<title>Too old paper here.</title>\n<year>2020</year>\n</article>\n</dblp>\n')
+    dump = tmp_path / "dblp.xml.gz"
+    dump.write_bytes(gzip.compress(xml.encode("iso-8859-1")))
+    idx = dblp_index(dump, min_year=2025)
+    assert idx["doi"] == {"10.1609/aaai.v40i1.1": "conf/aaai/Liu26"}
+    assert idx["title"] == {"godel meets transformers": "conf/aaai/Liu26"}
+    old = time.time() - 60 * 86400
+    os.utime(dump, (old, old))
+    with pytest.raises(RuntimeError, match="days old"):
+        dblp_index(dump, min_year=2025)

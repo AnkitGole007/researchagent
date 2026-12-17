@@ -1,0 +1,264 @@
+"""Provider fetchers for data layer v2 (docs/data-layer-v2-design.md, sections 4.1 and 5).
+
+Every response is saved raw (gzipped) before parsing, so the tables can be
+rebuilt or a parser bug replayed without fetching again. S2 vectors are the
+one exception: they go straight into papers_v2, and only the S2 ids and counts
+are kept raw, since 768 floats per paper would dwarf everything else.
+"""
+import gzip
+import html
+import json
+import logging
+import re
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Dict, Iterator, List, Optional
+
+import requests
+
+from .records import Candidate, norm_text
+
+log = logging.getLogger(__name__)
+UA = {"User-Agent": "ResearchAgent-data-v2/0.1"}
+
+# ---- arXiv OAI-PMH ----
+ARXIV_OAI = "https://oaipmh.arxiv.org/oai"
+ARXIV_DELAY_S = 3.0  # arXiv asks for at most one request every 3 seconds
+_NS = {"oai": "http://www.openarchives.org/OAI/2.0/", "ax": "http://arxiv.org/OAI/arXiv/"}
+
+
+def _get(url: str, params: dict, tries: int = 6, delay_s: float = 0.0, headers: Optional[dict] = None) -> requests.Response:
+    """GET with bounded retries. Honours Retry-After on 429 and 503."""
+    for attempt in range(tries):
+        if delay_s:
+            time.sleep(delay_s)
+        try:
+            r = requests.get(url, params=params, headers={**UA, **(headers or {})}, timeout=120)
+        except requests.RequestException as e:
+            log.warning("GET %s failed (%s), attempt %d", url, e, attempt + 1)
+            time.sleep(10 * (attempt + 1))
+            continue
+        if r.status_code in (429, 503):
+            wait = float(r.headers.get("Retry-After") or 10 * (attempt + 1))
+            log.info("%s %d, waiting %.0f s", url, r.status_code, wait)
+            time.sleep(min(wait, 120))
+            continue
+        r.raise_for_status()
+        return r
+    raise RuntimeError(f"GET {url} failed after {tries} tries")
+
+
+def _text(el, path: str) -> str:
+    found = el.find(path, _NS)
+    return " ".join((found.text or "").split()) if found is not None else ""
+
+
+def parse_arxiv_record(rec) -> Optional[Candidate]:
+    meta = rec.find("oai:metadata/ax:arXiv", _NS)
+    if meta is None:  # deleted record
+        return None
+    authors = []
+    for a in meta.findall("ax:authors/ax:author", _NS):
+        family, given = _text(a, "ax:keyname"), _text(a, "ax:forenames")
+        authors.append({"name": f"{given} {family}".strip(), "family": family})
+    cats = _text(meta, "ax:categories").split()
+    return Candidate(
+        source="arxiv",
+        ids={"arxiv": _text(meta, "ax:id"), "doi": _text(meta, "ax:doi").split(" ")[0]},
+        title=_text(meta, "ax:title"),
+        abstract=_text(meta, "ax:abstract"),
+        authors=authors,
+        pub_date=_text(meta, "ax:created"),  # v1 date
+        arxiv_categories=cats,
+        work_type="preprint",
+        abstract_license=_text(meta, "ax:license") or "arxiv-default",
+        field_group=cats[0] if cats else "",
+    )
+
+
+def arxiv_oai(from_date: str, until_date: str, raw_dir: Path) -> Iterator[Candidate]:
+    """Every record in set `cs` whose OAI datestamp (last change) is in the window."""
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    params = {"verb": "ListRecords", "set": "cs", "metadataPrefix": "arXiv", "from": from_date, "until": until_date}
+    page = 0
+    while True:
+        r = _get(ARXIV_OAI, params, delay_s=ARXIV_DELAY_S)
+        (raw_dir / f"page-{page:05d}.xml.gz").write_bytes(gzip.compress(r.content))
+        root = ET.fromstring(r.content)
+        for rec in root.iterfind(".//oai:record", _NS):
+            cand = parse_arxiv_record(rec)
+            if cand:
+                yield cand
+        token = root.find(".//oai:resumptionToken", _NS)
+        if token is None or not (token.text or "").strip():
+            return
+        params = {"verb": "ListRecords", "resumptionToken": token.text.strip()}
+        page += 1
+        if page % 20 == 0:
+            log.info("[arxiv] %d pages, cursor %s of %s", page, token.get("cursor"), token.get("completeListSize"))
+
+
+def arxiv_raw(raw_dir: Path) -> Iterator[Candidate]:
+    """Re-parse saved arXiv pages instead of fetching again."""
+    for p in sorted(raw_dir.glob("page-*.xml.gz")):
+        root = ET.fromstring(gzip.decompress(p.read_bytes()))
+        for rec in root.iterfind(".//oai:record", _NS):
+            cand = parse_arxiv_record(rec)
+            if cand:
+                yield cand
+
+
+# ---- OpenAlex ----
+OPENALEX = "https://api.openalex.org/works"
+OPENALEX_ARXIV_SOURCE = "S4306400194"
+OPENALEX_SELECT = ("id,doi,display_name,publication_date,type,primary_topic,authorships,"
+                   "abstract_inverted_index,locations,primary_location,best_oa_location,cited_by_count")
+
+
+def abstract_from_inverted(inv: Optional[Dict[str, List[int]]]) -> str:
+    if not inv:
+        return ""
+    pos = {p: w for w, ps in inv.items() for p in ps}
+    return " ".join(pos[i] for i in sorted(pos))
+
+
+def openalex_to_candidate(w: dict) -> Candidate:
+    arxiv_id = ""
+    for loc in w.get("locations") or []:
+        src = (loc.get("source") or {}).get("id") or ""
+        url = loc.get("landing_page_url") or ""
+        if src.endswith(OPENALEX_ARXIV_SOURCE) and "arxiv.org/abs/" in url:
+            arxiv_id = url.split("arxiv.org/abs/")[-1]
+            break
+    primary = w.get("primary_location") or {}
+    psrc = primary.get("source") or {}
+    venue = "" if (psrc.get("id") or "").endswith(OPENALEX_ARXIV_SOURCE) else (psrc.get("display_name") or "")
+    topic = w.get("primary_topic") or {}
+    return Candidate(
+        source="openalex",
+        ids={"openalex": w.get("id"), "doi": w.get("doi"), "arxiv": arxiv_id},
+        title=" ".join((w.get("display_name") or "").split()),
+        abstract=abstract_from_inverted(w.get("abstract_inverted_index")),
+        authors=[{"name": (a.get("author") or {}).get("display_name") or "",
+                  "openalex_author_id": ((a.get("author") or {}).get("id") or "").rsplit("/", 1)[-1]}
+                 for a in w.get("authorships") or []],
+        pub_date=w.get("publication_date") or "",
+        venue=venue,
+        venue_id=(psrc.get("id") or "").rsplit("/", 1)[-1],
+        venue_core=bool(psrc.get("is_core")),
+        work_type=w.get("type") or "",
+        abstract_license=((w.get("best_oa_location") or {}).get("license") or primary.get("license") or "unknown"),
+        field_group=(topic.get("subfield") or {}).get("display_name") or "",
+        citation_count=w.get("cited_by_count"),
+    )
+
+
+def openalex_works(filter_: str, api_key: str, raw_dir: Path) -> Iterator[Candidate]:
+    """Cursor-paged /works. One list call costs about $0.0001 of the free daily credit."""
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    params = {"filter": filter_, "per_page": 200, "cursor": "*", "select": OPENALEX_SELECT, "api_key": api_key}
+    page = 0
+    while params["cursor"]:
+        r = _get(OPENALEX, params, delay_s=0.1)
+        body = r.json()
+        results = body.get("results") or []
+        with gzip.open(raw_dir / f"page-{page:05d}.jsonl.gz", "wt", encoding="utf-8") as f:
+            for w in results:
+                f.write(json.dumps(w) + "\n")
+        for w in results:
+            yield openalex_to_candidate(w)
+        params["cursor"] = (body.get("meta") or {}).get("next_cursor") if results else None
+        page += 1
+        if page % 25 == 0:
+            log.info("[openalex] %d pages, %s total", page, (body.get("meta") or {}).get("count"))
+
+
+def openalex_raw(raw_dir: Path) -> Iterator[Candidate]:
+    """Re-parse saved OpenAlex pages instead of fetching again."""
+    for p in sorted(raw_dir.glob("page-*.jsonl.gz")):
+        with gzip.open(p, "rt", encoding="utf-8") as f:
+            for line in f:
+                yield openalex_to_candidate(json.loads(line))
+
+
+def openalex_count(filter_: str, api_key: str) -> int:
+    r = _get(OPENALEX, {"filter": filter_, "per_page": 1, "select": "id", "api_key": api_key})
+    return int(r.json()["meta"]["count"])
+
+
+# ---- Semantic Scholar ----
+S2_BATCH = "https://api.semanticscholar.org/graph/v1/paper/batch"
+S2_FIELDS = "paperId,externalIds,citationCount,embedding.specter_v2"
+
+
+def s2_batch(ids: List[str], api_key: str, raw_dir: Path, tag: str) -> List[Optional[dict]]:
+    """Up to 500 ids ("ARXIV:..." or "DOI:...") per call, about one call a second.
+    Returns one entry per id, None where S2 has no paper."""
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    for attempt in range(6):
+        time.sleep(1.1)
+        r = requests.post(S2_BATCH, params={"fields": S2_FIELDS}, json={"ids": ids},
+                          headers={**UA, "x-api-key": api_key}, timeout=120)
+        if r.status_code == 429 or r.status_code >= 500:
+            time.sleep(5 * (attempt + 1))
+            continue
+        r.raise_for_status()
+        out = r.json()
+        with gzip.open(raw_dir / f"{tag}.jsonl.gz", "wt", encoding="utf-8") as f:
+            for i, p in zip(ids, out):
+                slim = {k: v for k, v in (p or {}).items() if k != "embedding"}
+                f.write(json.dumps({"id": i, "paper": slim or None}) + "\n")
+        return out
+    raise RuntimeError("S2 batch failed after 6 tries")
+
+
+# ---- DBLP monthly dump (CC0, https://dblp.org/xml/dblp.xml.gz, about 1.1 GB) ----
+DBLP_MAX_AGE_DAYS = 45  # an older dump would push every new conference paper out (design doc 17.5)
+_DBLP_TYPES = "article|inproceedings|proceedings|incollection|book|phdthesis|mastersthesis|www|data"
+_DBLP_START = re.compile(r'^<(' + _DBLP_TYPES + r')\b[^>]*\bkey="([^"]+)"')
+_DBLP_FIELD = re.compile(r"<(year|ee|title)\b[^>]*>(.*?)</\1>")
+_DBLP_SPLIT = re.compile(r"(</(?:" + _DBLP_TYPES + r")>)<")  # one record often closes on the next one's line
+_TAG = re.compile(r"<[^>]+>")
+
+
+def dblp_index(dump: Path, min_year: int) -> Dict[str, Dict[str, str]]:
+    """{"doi": {doi: key}, "title": {title_norm: key}} for papers from min_year on, without
+    journals/corr (DBLP's arXiv mirror, which says nothing about the venue). A line scan,
+    not an XML parse: about 4.5 minutes for 13M records. Cached beside the dump."""
+    age_days = (time.time() - dump.stat().st_mtime) / 86400
+    if age_days > DBLP_MAX_AGE_DAYS:
+        raise RuntimeError(f"DBLP dump {dump} is {age_days:.0f} days old (limit {DBLP_MAX_AGE_DAYS}): download a new one")
+    cache = dump.with_name(f"{dump.name}.index-{min_year}-{int(dump.stat().st_mtime)}.json.gz")
+    if cache.exists():
+        with gzip.open(cache, "rt", encoding="utf-8") as f:
+            return json.load(f)
+    out: Dict[str, Dict[str, str]] = {"doi": {}, "title": {}}
+    cur: Optional[dict] = None
+    with gzip.open(dump, "rt", encoding="iso-8859-1") as f:  # non-ASCII arrives as HTML entities
+        for raw in f:
+            for line in _DBLP_SPLIT.sub(r"\1\n<", raw).split("\n"):
+                m = _DBLP_START.match(line)
+                if m:
+                    cur = {"type": m.group(1), "key": m.group(2), "ee": []}
+                if cur is None:
+                    continue
+                for k, v in _DBLP_FIELD.findall(line):
+                    if k == "ee":
+                        cur["ee"].append(v)
+                    else:
+                        cur[k] = html.unescape(_TAG.sub("", v))
+                if line.rstrip().endswith(f"</{cur['type']}>"):
+                    if (cur["type"] in ("inproceedings", "article", "incollection") and cur.get("year", "0") >= str(min_year)
+                            and not cur["key"].startswith("journals/corr/")):
+                        for e in cur["ee"]:
+                            if "doi.org/" in e:
+                                out["doi"][e.split("doi.org/", 1)[1].lower()] = cur["key"]
+                        t = norm_text(cur.get("title", "").rstrip("."))
+                        if t:
+                            out["title"].setdefault(t, cur["key"])
+                    cur = None
+    with gzip.open(cache, "wt", encoding="utf-8") as f:
+        json.dump(out, f)
+    log.info("dblp: %d DOIs, %d titles from %d on", len(out["doi"]), len(out["title"]), min_year)
+    return out

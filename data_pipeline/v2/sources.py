@@ -17,7 +17,7 @@ from typing import Dict, Iterator, List, Optional
 
 import requests
 
-from .records import Candidate, norm_text
+from .records import AAAI_SIDE_TRACK, Candidate, norm_text
 
 log = logging.getLogger(__name__)
 UA = {"User-Agent": "ResearchAgent-data-v2/0.1"}
@@ -29,7 +29,8 @@ _NS = {"oai": "http://www.openarchives.org/OAI/2.0/", "ax": "http://arxiv.org/OA
 
 
 def _get(url: str, params: dict, tries: int = 6, delay_s: float = 0.0, headers: Optional[dict] = None) -> requests.Response:
-    """GET with bounded retries. Honours Retry-After on 429 and 503."""
+    """GET with bounded retries on 429 and every 5xx. Honours Retry-After. AAAI's OAI server
+    sometimes returns a one-off 500 partway through a harvest."""
     for attempt in range(tries):
         if delay_s:
             time.sleep(delay_s)
@@ -39,7 +40,7 @@ def _get(url: str, params: dict, tries: int = 6, delay_s: float = 0.0, headers: 
             log.warning("GET %s failed (%s), attempt %d", url, e, attempt + 1)
             time.sleep(10 * (attempt + 1))
             continue
-        if r.status_code in (429, 503):
+        if r.status_code == 429 or r.status_code >= 500:
             wait = float(r.headers.get("Retry-After") or 10 * (attempt + 1))
             log.info("%s %d, waiting %.0f s", url, r.status_code, wait)
             time.sleep(min(wait, 120))
@@ -74,6 +75,7 @@ def parse_arxiv_record(rec) -> Optional[Candidate]:
         work_type="preprint",
         abstract_license=_text(meta, "ax:license") or "arxiv-default",
         field_group=cats[0] if cats else "",
+        comments=" ".join(x for x in (_text(meta, "ax:comments"), _text(meta, "ax:journal-ref")) if x),
     )
 
 
@@ -217,19 +219,19 @@ def s2_batch(ids: List[str], api_key: str, raw_dir: Path, tag: str) -> List[Opti
 DBLP_MAX_AGE_DAYS = 45  # an older dump would push every new conference paper out (design doc 17.5)
 _DBLP_TYPES = "article|inproceedings|proceedings|incollection|book|phdthesis|mastersthesis|www|data"
 _DBLP_START = re.compile(r'^<(' + _DBLP_TYPES + r')\b[^>]*\bkey="([^"]+)"')
-_DBLP_FIELD = re.compile(r"<(year|ee|title)\b[^>]*>(.*?)</\1>")
+_DBLP_FIELD = re.compile(r"<(year|ee|title|booktitle|journal)\b[^>]*>(.*?)</\1>")
 _DBLP_SPLIT = re.compile(r"(</(?:" + _DBLP_TYPES + r")>)<")  # one record often closes on the next one's line
 _TAG = re.compile(r"<[^>]+>")
 
 
 def dblp_index(dump: Path, min_year: int) -> Dict[str, Dict[str, str]]:
-    """{"doi": {doi: key}, "title": {title_norm: key}} for papers from min_year on, without
+    """{"doi": {doi: "key<TAB>venue"}, "title": {title_norm: "key<TAB>venue"}} for papers from min_year on, without
     journals/corr (DBLP's arXiv mirror, which says nothing about the venue). A line scan,
     not an XML parse: about 4.5 minutes for 13M records. Cached beside the dump."""
     age_days = (time.time() - dump.stat().st_mtime) / 86400
     if age_days > DBLP_MAX_AGE_DAYS:
         raise RuntimeError(f"DBLP dump {dump} is {age_days:.0f} days old (limit {DBLP_MAX_AGE_DAYS}): download a new one")
-    cache = dump.with_name(f"{dump.name}.index-{min_year}-{int(dump.stat().st_mtime)}.json.gz")
+    cache = dump.with_name(f"{dump.name}.index2-{min_year}-{int(dump.stat().st_mtime)}.json.gz")
     if cache.exists():
         with gzip.open(cache, "rt", encoding="utf-8") as f:
             return json.load(f)
@@ -251,14 +253,109 @@ def dblp_index(dump: Path, min_year: int) -> Dict[str, Dict[str, str]]:
                 if line.rstrip().endswith(f"</{cur['type']}>"):
                     if (cur["type"] in ("inproceedings", "article", "incollection") and cur.get("year", "0") >= str(min_year)
                             and not cur["key"].startswith("journals/corr/")):
+                        val = f"{cur['key']}\t{cur.get('booktitle') or cur.get('journal') or ''}"
                         for e in cur["ee"]:
                             if "doi.org/" in e:
-                                out["doi"][e.split("doi.org/", 1)[1].lower()] = cur["key"]
+                                out["doi"][e.split("doi.org/", 1)[1].lower()] = val
                         t = norm_text(cur.get("title", "").rstrip("."))
                         if t:
-                            out["title"].setdefault(t, cur["key"])
+                            out["title"].setdefault(t, val)
                     cur = None
     with gzip.open(cache, "wt", encoding="utf-8") as f:
         json.dump(out, f)
     log.info("dblp: %d DOIs, %d titles from %d on", len(out["doi"]), len(out["title"]), min_year)
+    return out
+
+
+# ---- AAAI proceedings, OJS OAI-PMH (design doc 17.16). Gives each paper's track as an OAI set ----
+AAAI_OAI = "https://ojs.aaai.org/index.php/AAAI/oai"
+_OAI = {"oai": "http://www.openarchives.org/OAI/2.0/", "dc": "http://purl.org/dc/elements/1.1/"}
+
+
+def _oai_xml(params: dict) -> ET.Element:
+    r = _get(AAAI_OAI, params, delay_s=1.0)
+    if "xml" not in r.headers.get("content-type", ""):  # a bot-check page comes back as HTML with status 200
+        raise RuntimeError(f"AAAI OAI returned {r.headers.get('content-type')} instead of XML: blocked?")
+    return ET.fromstring(r.content)
+
+
+def aaai_side_tracks(raw_dir: Path) -> Iterator[dict]:
+    """Every record, all years, in the AAAI sets whose name is a side track (AAAI_SIDE_TRACK),
+    harvested set by set and saved raw. Only these are needed: the tier drops them. A full
+    ListRecords harvest is not used, because AAAI's server returns 500 on one page of it
+    every time (2026-12-18), most likely one broken record."""
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    sets: Dict[str, str] = {}
+    params = {"verb": "ListSets"}
+    while True:  # ListSets is paged too, 100 sets a page
+        root = _oai_xml(params)
+        sets.update({s.findtext("oai:setSpec", "", _OAI): s.findtext("oai:setName", "", _OAI)
+                     for s in root.iterfind(".//oai:set", _OAI)})
+        token = root.find(".//oai:resumptionToken", _OAI)
+        if token is None or not (token.text or "").strip():
+            break
+        params = {"verb": "ListSets", "resumptionToken": token.text.strip()}
+    log.info("aaai: %d sets, %d side tracks", len(sets), sum(bool(AAAI_SIDE_TRACK.search(n)) for n in sets.values()))
+    page = 0
+    for spec in sorted(s for s, name in sets.items() if AAAI_SIDE_TRACK.search(name)):
+        params = {"verb": "ListRecords", "metadataPrefix": "oai_dc", "set": spec}
+        while True:
+            root = _oai_xml(params)
+            if root.find(".//oai:error", _OAI) is not None:  # noRecordsMatch for an empty set
+                break
+            (raw_dir / f"page-{page:05d}.xml.gz").write_bytes(gzip.compress(ET.tostring(root)))
+            page += 1
+            yield from _aaai_records(root)
+            token = root.find(".//oai:resumptionToken", _OAI)
+            if token is None or not (token.text or "").strip():
+                break
+            params = {"verb": "ListRecords", "resumptionToken": token.text.strip()}
+
+
+def _aaai_records(root: ET.Element) -> Iterator[dict]:
+    for rec in root.iterfind(".//oai:record", _OAI):
+        doi = next((i.text.strip().lower() for i in rec.iterfind(".//dc:identifier", _OAI)
+                    if i.text and i.text.strip().startswith("10.")), "")
+        if doi:
+            yield {"doi": doi, "set": rec.findtext("oai:header/oai:setSpec", "", _OAI),
+                   "title": rec.findtext(".//dc:title", "", _OAI)}
+
+
+def aaai_raw(raw_dir: Path) -> Iterator[dict]:
+    for p in sorted(raw_dir.glob("page-*.xml.gz")):
+        yield from _aaai_records(ET.fromstring(gzip.decompress(p.read_bytes())))
+
+
+# ---- CVF Open Access (CVPR, ICCV main conference). One page per conference and year ----
+CVF = "https://openaccess.thecvf.com"
+_CVF_ARXIV = re.compile(r"arxiv\.org/abs/(\d{4}\.\d{4,5})")
+
+
+def cvf_papers(conf_year: str, raw_dir: Path) -> List[dict]:
+    """[{"title_norm", "arxiv", "venue"}] for one main-conference page such as "CVPR2025".
+    A page that does not exist yet (404) gives []. A page that exists but lists no paper
+    raises, since that means a layout change or a bot-check page. Saved pages are final."""
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    path = raw_dir / f"{conf_year}.html.gz"
+    if path.exists():
+        html_text = gzip.decompress(path.read_bytes()).decode("utf-8")
+    else:
+        time.sleep(2.0)
+        r = requests.get(f"{CVF}/{conf_year}", params={"day": "all"}, headers=UA, timeout=120)
+        if r.status_code == 404:
+            return []
+        r.raise_for_status()
+        html_text = r.text
+    blocks = html_text.split('<dt class="ptitle">')[1:]
+    if not blocks:
+        raise RuntimeError(f"CVF {conf_year}: no papers on the page, layout change or blocked?")
+    if not path.exists():
+        path.write_bytes(gzip.compress(html_text.encode("utf-8")))
+    venue = re.sub(r"(\D+)(\d+)", r"\1 \2", conf_year)
+    out = []
+    for b in blocks:
+        m = re.search(r"<a [^>]*>(.*?)</a>", b, re.S)
+        ax = _CVF_ARXIV.search(b)
+        out.append({"title_norm": norm_text(html.unescape(_TAG.sub("", m.group(1))) if m else ""),
+                    "arxiv": ax.group(1) if ax else "", "venue": venue})
     return out

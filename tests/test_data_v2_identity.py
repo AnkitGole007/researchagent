@@ -178,9 +178,79 @@ def test_dblp_index_reads_records_sharing_a_line_skips_corr_and_refuses_old_dump
     dump = tmp_path / "dblp.xml.gz"
     dump.write_bytes(gzip.compress(xml.encode("iso-8859-1")))
     idx = dblp_index(dump, min_year=2025)
-    assert idx["doi"] == {"10.1609/aaai.v40i1.1": "conf/aaai/Liu26"}
-    assert idx["title"] == {"godel meets transformers": "conf/aaai/Liu26"}
+    assert idx["doi"] == {"10.1609/aaai.v40i1.1": "conf/aaai/Liu26\t"}
+    assert idx["title"] == {"godel meets transformers": "conf/aaai/Liu26\t"}
     old = time.time() - 60 * 86400
     os.utime(dump, (old, old))
     with pytest.raises(RuntimeError, match="days old"):
         dblp_index(dump, min_year=2025)
+
+
+def test_venue_tier_from_dblp_main_track_only():
+    from data_pipeline.v2.records import venue_tier
+    dblp = {"doi": {"10.1/main": "conf/iclr/LiuZ26\tICLR", "10.1/ws": "conf/cvpr/KimW26\tCVPR Workshops",
+                    "10.1/regional": "conf/icaace/Wu26\tICAACE"},
+            "title": {"a paper found by its title": "conf/acl/Rao26\tACL (Findings)"}}
+    c = lambda **kw: [Candidate(source="openalex", ids={"openalex": "W1", **kw.pop("ids", {})}, title=kw.pop("title", "x y z"), **kw)]
+    assert venue_tier(c(ids={"doi": "10.1/main"}), dblp) == (1, "dblp", "conf/iclr/LiuZ26", "ICLR")
+    assert venue_tier(c(ids={"doi": "10.1/ws"}), dblp)[0] == 2            # workshop track
+    assert venue_tier(c(title="A paper found by its title"), dblp)[0] == 2  # Findings
+    assert venue_tier(c(ids={"doi": "10.1/regional"}), dblp)[:2] == (2, "")
+    assert venue_tier(c(ids={"dblp": "conf/nips/Ng26"}), dblp)[:2] == (1, "dblp")  # S2 key when the dump has nothing
+
+
+def test_venue_tier_from_arxiv_comments_needs_acceptance_a_year_and_a_main_track():
+    from data_pipeline.v2.records import venue_tier
+    none = {"doi": {}, "title": {}}
+    ax = lambda comments: [Candidate(source="arxiv", ids={"arxiv": "2603.00001"}, title="t", comments=comments)]
+    assert venue_tier(ax("Accepted at ICLR 2026, 12 pages"), none)[:2] == (1, "arxiv_comment")
+    assert venue_tier(ax("To appear in NeurIPS'25"), none)[0] == 1
+    assert venue_tier(ax("Submitted to ICLR 2026"), none)[0] == 2           # not accepted
+    assert venue_tier(ax("Accepted at the ICLR 2026 workshop on agents"), none)[0] == 2
+    assert venue_tier(ax("Accepted at EACL 2026"), none)[0] == 2            # EACL is not ACL
+    assert venue_tier(ax("Accepted to CHI EA 2026"), none)[0] == 2          # extended abstract
+    assert venue_tier(ax("Accepted at CVPR"), none)[0] == 2                 # no year
+
+
+def test_dblp_keys_keep_their_case():
+    assert norm_id("dblp", " conf/aaai/LiuZ26 ") == "conf/aaai/LiuZ26"
+
+
+def test_venue_tier_drops_aaai_side_tracks_and_takes_cvf_main_conference():
+    from data_pipeline.v2.records import AAAI_SIDE_TRACK, venue_tier
+    dblp = {"doi": {"10.1609/aaai.v40i1.1": "conf/aaai/Main26\tAAAI", "10.1609/aaai.v40i9.9": "conf/aaai/Stu26\tAAAI"},
+            "title": {}}
+    extra = {"aaai_side": {"10.1609/aaai.v40i9.9"}, "cvf_arxiv": {"2503.01234": "CVPR 2025"},
+             "cvf_title": {"a cvpr paper with no arxiv id": "CVPR 2025"}}
+    oa = lambda doi: [Candidate(source="openalex", ids={"doi": doi}, title="x y z")]
+    assert venue_tier(oa("10.1609/aaai.v40i1.1"), dblp, extra)[:2] == (1, "dblp")
+    assert venue_tier(oa("10.1609/aaai.v40i9.9"), dblp, extra)[0] == 2
+    ax = [Candidate(source="arxiv", ids={"arxiv": "2503.01234"}, title="t")]
+    assert venue_tier(ax, dblp, extra) == (1, "cvf", "", "CVPR 2025")
+    assert venue_tier([Candidate(source="openalex", ids={}, title="A CVPR paper with no arXiv id")], dblp, extra)[:2] == (1, "cvf")
+    assert AAAI_SIDE_TRACK.search("AAAI Student Abstract and Poster Program") and AAAI_SIDE_TRACK.search("IAAI Deployed Papers")
+    assert not AAAI_SIDE_TRACK.search("AAAI Technical Track on Computer Vision I")
+    assert not AAAI_SIDE_TRACK.search("AAAI Special Track on AI for Social Impact")
+
+
+def test_aaai_oai_records_and_cvf_page_parse(tmp_path):
+    import gzip
+    import pytest
+    from data_pipeline.v2.sources import aaai_raw, cvf_papers
+    oai = ('<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/"><ListRecords><record><header>'
+           '<identifier>oai:ojs.aaai.org:article/1</identifier><setSpec>AAAI:STU</setSpec></header><metadata>'
+           '<oai_dc:dc xmlns:oai_dc="http://www.openarchives.org/OAI/2.0/oai_dc/" xmlns:dc="http://purl.org/dc/elements/1.1/">'
+           '<dc:title>A Student Abstract</dc:title><dc:identifier>https://ojs.aaai.org/x/1</dc:identifier>'
+           '<dc:identifier>10.1609/AAAI.v40i9.9</dc:identifier></oai_dc:dc></metadata></record></ListRecords></OAI-PMH>')
+    (tmp_path / "page-00000.xml.gz").write_bytes(gzip.compress(oai.encode()))
+    assert list(aaai_raw(tmp_path)) == [{"doi": "10.1609/aaai.v40i9.9", "set": "AAAI:STU", "title": "A Student Abstract"}]
+    page = ('<dl><dt class="ptitle"><br><a href="/content/x.html">Deep &amp; Wide Nets</a></dt><dd>A. B</dd>'
+            '<dd><a href="http://arxiv.org/abs/2503.01234">arXiv</a></dd>'
+            '<dt class="ptitle"><br><a href="/content/y.html">No Preprint Here</a></dt><dd>C. D</dd></dl>')
+    (tmp_path / "CVPR2025.html.gz").write_bytes(gzip.compress(page.encode()))
+    assert cvf_papers("CVPR2025", tmp_path) == [
+        {"title_norm": "deep wide nets", "arxiv": "2503.01234", "venue": "CVPR 2025"},
+        {"title_norm": "no preprint here", "arxiv": "", "venue": "CVPR 2025"}]
+    (tmp_path / "ICCV2025.html.gz").write_bytes(gzip.compress(b"<html>Access Denied</html>"))
+    with pytest.raises(RuntimeError, match="no papers"):
+        cvf_papers("ICCV2025", tmp_path)

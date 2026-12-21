@@ -28,8 +28,8 @@ from dotenv import load_dotenv
 from lancedb.index import IvfPq
 
 from . import sources
-from .records import (PAPER_SIGNALS_SCHEMA, PAPERS_V2_SCHEMA, VECTOR_DIM, WORK_IDS_SCHEMA, Candidate, Resolver,
-                      canonical, is_blocked, norm_text, venue_rule)
+from .records import (PAPER_SIGNALS_SCHEMA, PAPERS_V2_SCHEMA, TOP_VENUES, VECTOR_DIM, WORK_IDS_SCHEMA, Candidate, Resolver,
+                      canonical, is_blocked, norm_text, venue_rule, venue_tier)
 
 log = logging.getLogger("v2")
 # English only (user, 2026-12-16): the app supports English briefs, and non-English
@@ -111,6 +111,17 @@ def build(args) -> None:
     metrics["cut_top_venues"] = Counter(next((c.venue for c in res.works[w] if c.venue), "") for w in cut).most_common(20)
     log.info("venue rule: %s", metrics["admitted_by"])
 
+    # 3c. Track facts for the top-venue tier (design doc 17.16): AAAI side tracks from its OAI sets,
+    # and CVPR/ICCV main-conference papers from CVF's one-page-per-conference listings.
+    aaai_dir = raw / "aaai_side" / args.month
+    aaai_side = {r["doi"] for r in _cached(aaai_dir, lambda: sources.aaai_side_tracks(aaai_dir), sources.aaai_raw)}
+    cvf = [p for conf in (f"CVPR{y - 1}", f"CVPR{y}") + tuple(f"ICCV{x}" for x in (y - 1, y) if x % 2)
+           for p in sources.cvf_papers(conf, raw / "cvf")]
+    extra = {"aaai_side": aaai_side, "cvf_arxiv": {p["arxiv"]: p["venue"] for p in cvf if p["arxiv"]},
+             "cvf_title": {p["title_norm"]: p["venue"] for p in cvf if p["title_norm"]}}
+    metrics["aaai_side_track_dois"] = len(aaai_side)
+    metrics["cvf_papers"] = dict(Counter(p["venue"] for p in cvf))
+
     # 4. S2 lookup per work: arXiv id first, else a publisher DOI.
     s2_key = os.environ["S2_API_KEY"]
     s2_dir = raw / "s2" / args.month
@@ -170,6 +181,12 @@ def build(args) -> None:
             continue
         row = canonical(wid, cands, now)
         row["admitted_by"] = reason[wid]
+        tier, tier_src, dkey, dvenue = venue_tier(cands, dblp, extra)
+        row.update(venue_tier=tier, venue_tier_source=tier_src)
+        if dkey:
+            row["dblp_key"] = dkey  # the dump's own key, in DBLP's case
+        if dvenue and not row["venue"]:
+            row["venue"], row["venue_source"] = dvenue, "dblp"
         vec = vectors.get(wid)
         row.update(vector=vec, vector_source="s2" if vec else "", vector_text_hash=row["text_hash"] if vec else "",
                    has_vector=bool(vec), fame_tier=0, citation_tier=0)
@@ -204,7 +221,7 @@ def build(args) -> None:
     t = time.time()
     for col in ("work_id", "pub_date", "year"):
         papers.create_scalar_index(col, index_type="BTREE")
-    for col in ("has_vector", "work_type", "date_precision", "is_landmark", "admitted_by"):
+    for col in ("has_vector", "work_type", "date_precision", "is_landmark", "admitted_by", "venue_tier"):
         papers.create_scalar_index(col, index_type="BITMAP")
     timings["scalar_s"] = round(time.time() - t, 1)
     metrics["index_timings"] = timings
@@ -224,6 +241,9 @@ def build(args) -> None:
         "+".join(sorted({c.source for c in res.works[r["work_id"]]} - {"s2"})) for r in rows if not r["has_vector"]))
     metrics["abstract_source"] = dict(Counter(r["abstract_source"] for r in rows))
     metrics["work_type"] = dict(Counter(r["work_type"] for r in rows))
+    metrics["venue_tier"] = dict(Counter(f'{r["venue_tier"]}:{r["venue_tier_source"]}' for r in rows))
+    metrics["tier1_venues"] = Counter(TOP_VENUES.get("/".join(r["dblp_key"].split("/")[:2]), "(arXiv comment)") if r["venue_tier_source"] == "dblp" else f'({r["venue_tier_source"]})'
+                                      for r in rows if r["venue_tier"] == 1).most_common(40)
     metrics.update(_old_table_coverage(args.old_db, args.month, rows))
     metrics["total_s"] = round(time.time() - t0, 1)
 

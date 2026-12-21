@@ -63,6 +63,8 @@ PAPERS_V2_SCHEMA = pa.schema([
     pa.field("venue_source", pa.string()),
     pa.field("venue_id", pa.string()),     # OpenAlex source id
     pa.field("admitted_by", pa.string()),  # venue_rule(): arxiv, dblp or core
+    pa.field("venue_tier", pa.int8()),     # venue_tier(): 1 top venue, 2 every other admitted work
+    pa.field("venue_tier_source", pa.string()),  # dblp or arxiv_comment, empty for tier 2
     pa.field("pub_date", pa.date32()),
     pa.field("date_precision", pa.string()),
     pa.field("year", pa.int32()),
@@ -130,6 +132,8 @@ def norm_text(s: Optional[str]) -> str:
 
 
 def norm_id(scheme: str, value: Optional[str]) -> str:
+    if scheme == "dblp":
+        return (value or "").strip()  # DBLP keys are case-sensitive (conf/aaai/LiuZ26)
     v = (value or "").strip().lower()
     if scheme == "doi":
         v = re.sub(r"^(https?://(dx\.)?doi\.org/|doi:)", "", v)
@@ -152,6 +156,7 @@ class Candidate:
     venue: str = ""
     venue_id: str = ""           # OpenAlex source id of the primary location
     venue_core: bool = False     # OpenAlex source.is_core (CWTS core journal list)
+    comments: str = ""           # arXiv comments plus journal-ref ("Accepted at ICLR 2026")
     arxiv_categories: List[str] = field(default_factory=list)
     work_type: str = ""
     abstract_license: str = "unknown"
@@ -288,6 +293,8 @@ def canonical(work_id: str, cands: List[Candidate], now: str) -> dict:
         "venue_source": venue_c.source if venue_c else "",
         "venue_id": next((c.venue_id for c in cands if c.venue_id), ""),
         "admitted_by": "",
+        "venue_tier": 2,
+        "venue_tier_source": "",
         "pub_date": pub_date or None,
         "date_precision": date_c.date_precision if date_c else "",
         "year": int(pub_date[:4]) if pub_date else 0,
@@ -357,3 +364,102 @@ def venue_rule(works: Dict[str, List[Candidate]], dblp: Dict[str, Dict[str, str]
         else:
             out[wid] = "cut"
     return out
+
+
+# ---- Top-venue tier (design doc 17.14). List approved by the user on 2026-12-18 ----
+# Our own list of DBLP key prefixes. A list of venue names is a fact, so no ranking's licence
+# applies. Seeded from the venues March 2026 papers came from (DBLP keys and arXiv comments),
+# then filled out per area with the venues the field usually calls top.
+TOP_VENUES = {
+    # Machine learning and AI
+    "conf/nips": "NeurIPS", "conf/icml": "ICML", "conf/iclr": "ICLR", "conf/aaai": "AAAI",
+    "conf/ijcai": "IJCAI", "conf/colt": "COLT", "conf/aistats": "AISTATS", "conf/uai": "UAI",
+    "conf/atal": "AAMAS", "journals/jmlr": "JMLR", "journals/tmlr": "TMLR", "journals/ai": "AIJ",
+    "journals/pami": "TPAMI",
+    # Vision
+    "conf/cvpr": "CVPR", "conf/iccv": "ICCV", "conf/eccv": "ECCV", "journals/ijcv": "IJCV",
+    # Language
+    "conf/acl": "ACL", "conf/emnlp": "EMNLP", "conf/naacl": "NAACL", "journals/tacl": "TACL",
+    # Data mining, web, retrieval, databases
+    "conf/kdd": "KDD", "conf/www": "WWW", "conf/sigir": "SIGIR", "conf/wsdm": "WSDM", "conf/icdm": "ICDM",
+    "conf/recsys": "RecSys", "conf/sigmod": "SIGMOD", "journals/pacmmod": "SIGMOD", "journals/pvldb": "VLDB",
+    "conf/icde": "ICDE", "conf/pods": "PODS", "journals/tkde": "TKDE",
+    # Systems, architecture, networks
+    "conf/osdi": "OSDI", "conf/sosp": "SOSP", "conf/nsdi": "NSDI", "conf/eurosys": "EuroSys",
+    "conf/usenix": "USENIX ATC", "conf/fast": "FAST", "conf/asplos": "ASPLOS", "conf/isca": "ISCA",
+    "conf/micro": "MICRO", "conf/hpca": "HPCA", "conf/sc": "SC", "conf/sigcomm": "SIGCOMM",
+    "conf/mobicom": "MobiCom", "conf/infocom": "INFOCOM",
+    # Security
+    "conf/ccs": "CCS", "conf/uss": "USENIX Security", "conf/sp": "IEEE S&P", "conf/ndss": "NDSS",
+    # Theory
+    "conf/stoc": "STOC", "conf/focs": "FOCS", "conf/soda": "SODA", "conf/icalp": "ICALP",
+    "conf/compgeom": "SoCG",
+    # Programming languages and software engineering
+    "journals/pacmpl": "PLDI/POPL/OOPSLA", "conf/pldi": "PLDI", "conf/popl": "POPL", "conf/icse": "ICSE",
+    "conf/sigsoft": "FSE", "journals/pacmse": "FSE", "conf/kbse": "ASE", "conf/issta": "ISSTA",
+    "journals/tse": "TSE",
+    # HCI and graphics
+    "conf/chi": "CHI", "conf/uist": "UIST", "journals/tog": "SIGGRAPH/TOG", "journals/tvcg": "TVCG",
+    # Robotics and medical imaging
+    "conf/icra": "ICRA", "conf/iros": "IROS", "conf/rss": "RSS", "conf/corl": "CoRL",
+    "journals/trob": "T-RO", "journals/ijrr": "IJRR", "conf/miccai": "MICCAI",
+}
+# Names authors write in arXiv comments, mapped to the same prefixes.
+_COMMENT_NAMES = {"NeurIPS": "conf/nips", "NIPS": "conf/nips", "IEEE S&P": "conf/sp", "S&P": "conf/sp",
+                  "Oakland": "conf/sp", "USENIX Security": "conf/uss", "SIGGRAPH": "journals/tog",
+                  "OOPSLA": "journals/pacmpl", "PLDI": "journals/pacmpl", "POPL": "journals/pacmpl",
+                  "The Web Conference": "conf/www", "VLDB": "journals/pvldb", "FSE": "conf/sigsoft"}
+for _prefix, _name in TOP_VENUES.items():
+    if "/" not in _name and " " not in _name:
+        _COMMENT_NAMES.setdefault(_name, _prefix)
+# A venue name followed by a year ("ICLR 2026", "CVPR'26"), so "RSS feed" or "CHI EA" never count.
+_COMMENT_VENUE = re.compile(r"(?<![A-Za-z])(" + "|".join(re.escape(n) for n in sorted(_COMMENT_NAMES, key=len, reverse=True))
+                            + r")\s*'?\s*(?:20)?2\d\b")
+_COMMENT_ACCEPTED = re.compile(r"accepted|to appear|published|camera[- ]ready|in proceedings", re.I)
+# Side tracks share the main venue's DBLP prefix. They stay tier 2.
+_LESSER_TRACK = re.compile(r"workshop|findings|companion|demo|poster|adjunct|extended abstract|late[- ]breaking|"
+                           r"short paper|student|doctoral|tutorial|\bWS\b|\bEA\b", re.I)
+
+
+def _top_prefix(key: str) -> str:
+    prefix = "/".join(key.split("/")[:2])
+    return prefix if prefix in TOP_VENUES else ""
+
+
+# AAAI's OAI sets name the track. These sit in the main AAAI volume but are not main-track papers.
+AAAI_SIDE_TRACK = re.compile(r"Student|Undergraduate|Doctoral|Demonstration|EAAI|IAAI|Senior Member|New Faculty|"
+                             r"Short Papers|What's Hot|Sister Conference|Errata|Frontmatter", re.I)
+
+
+def venue_tier(cands: List[Candidate], dblp: Dict[str, Dict[str, str]],
+               extra: Optional[Dict[str, object]] = None) -> Tuple[int, str, str, str]:
+    """(tier, source, dblp_key, dblp_venue) for one admitted work. Tier 1 when the DBLP dump
+    places the paper in a main track of a TOP_VENUES venue, or when its arXiv comments say it
+    was accepted at one, or when CVF lists it in a CVPR or ICCV main conference. Otherwise tier 2.
+    S2's DBLP key alone carries no track name, so it only counts when the dump has not seen the
+    paper. `extra`: "aaai_side" (DOIs in AAAI side tracks), "cvf_arxiv" and "cvf_title" (to venue).
+    ponytail: comments are the authors' own claim. The dump confirms them on a later monthly re-score."""
+    hit = ""
+    for c in cands:
+        hit = dblp["doi"].get(c.ids.get("doi", ""), "") or (dblp["title"].get(c.title_norm, "") if c.title_norm else "")
+        if hit:
+            break
+    key, book = hit.split("\t", 1) if hit else ("", "")
+    extra = extra or {}
+    aaai_side = any(c.ids.get("doi", "") in extra.get("aaai_side", ()) for c in cands)
+    if key and _top_prefix(key) and not _LESSER_TRACK.search(book) and not aaai_side:
+        return 1, "dblp", key, book
+    s2_key = next((c.ids["dblp"] for c in cands if c.ids.get("dblp") and not c.ids["dblp"].startswith("journals/corr")), "")
+    if not key and s2_key and _top_prefix(s2_key) and not aaai_side:
+        return 1, "dblp", s2_key, ""
+    for c in cands:
+        cvf = extra.get("cvf_arxiv", {}).get(c.ids.get("arxiv", "")) or \
+            (extra.get("cvf_title", {}).get(c.title_norm) if c.title_norm else None)
+        if cvf:
+            return 1, "cvf", key or s2_key, book or cvf
+    for c in cands:
+        if c.comments and _COMMENT_ACCEPTED.search(c.comments) and not _LESSER_TRACK.search(c.comments) \
+                and _COMMENT_VENUE.search(c.comments):
+            return 1, "arxiv_comment", key or s2_key, book
+    return 2, "", key or s2_key, book
+

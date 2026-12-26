@@ -14,7 +14,7 @@ import re
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional
+from typing import Dict, Iterable, Iterator, List, Optional
 
 import requests
 
@@ -354,6 +354,22 @@ def aaai_raw(raw_dir: Path) -> Iterator[dict]:
 # ---- CVF Open Access (CVPR, ICCV main conference). One page per conference and year ----
 CVF = "https://openaccess.thecvf.com"
 _CVF_ARXIV = re.compile(r"arxiv\.org/abs/(\d{4}\.\d{4,5})")
+
+
+_DBLP_CVF = re.compile(r"conf/(cvpr|iccv)/[^\t]*?(\d\d)[a-z]*\t(?:CVPR|ICCV)$")  # main volume only, "CVPR Workshops" fails
+
+
+def cvf_wanted(years: Iterable[int], dblp: Dict[str, Dict[str, str]], raw_dir: Path) -> List[str]:
+    """The conferences to read from CVF: saved pages, and those the DBLP dump does not list yet.
+    CVF answers some automated requests with 403 (2026-12-25), so it gets no request DBLP makes needless."""
+    listed: Dict[str, int] = {}
+    for val in dblp["title"].values():
+        m = _DBLP_CVF.match(val)
+        if m:
+            conf = f"{m.group(1).upper()}20{m.group(2)}"
+            listed[conf] = listed.get(conf, 0) + 1
+    confs = [f"CVPR{y}" for y in years] + [f"ICCV{y}" for y in years if y % 2]
+    return [c for c in confs if (raw_dir / f"{c}.html.gz").exists() or listed.get(c, 0) < 1000]
 
 
 def cvf_papers(conf_year: str, raw_dir: Path) -> List[dict]:

@@ -258,6 +258,15 @@ def test_aaai_oai_records_and_cvf_page_parse(tmp_path):
         cvf_papers("ICCV2025", tmp_path)
 
 
+def test_cvf_is_only_asked_for_what_dblp_lacks(tmp_path):
+    from data_pipeline.v2.sources import cvf_wanted
+    titles = {f"a{i}": f"conf/cvpr/Smith{i}X24a\tCVPR" for i in range(1000)}
+    titles.update({f"w{i}": f"conf/cvpr/Smith{i}X25\tCVPR Workshops" for i in range(1000)})
+    assert cvf_wanted(range(2024, 2026), {"title": titles}, tmp_path) == ["CVPR2025", "ICCV2025"]
+    (tmp_path / "CVPR2024.html.gz").write_bytes(b"saved")
+    assert "CVPR2024" in cvf_wanted(range(2024, 2026), {"title": titles}, tmp_path)
+
+
 def test_core_flag_needs_a_second_quality_list():
     src = lambda lists: {"id": "W1", "display_name": "T", "primary_location": {"source": {"id": "S1", "is_core": True, "listed_in": lists}}}
     assert not openalex_to_candidate(src(["cwts-core"])).venue_core

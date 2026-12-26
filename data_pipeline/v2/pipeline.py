@@ -153,8 +153,7 @@ def build(args) -> None:
     aaai_dir = raw / "aaai_side" / key
     aaai_side = {r["doi"] for r in _cached(aaai_dir, lambda: sources.aaai_side_tracks(aaai_dir), sources.aaai_raw)}
     years = range(first.year - 1, last.year + 1)
-    cvf = [p for conf in [f"CVPR{x}" for x in years] + [f"ICCV{x}" for x in years if x % 2]
-           for p in sources.cvf_papers(conf, raw / "cvf")]
+    cvf = [p for conf in sources.cvf_wanted(years, dblp, raw / "cvf") for p in sources.cvf_papers(conf, raw / "cvf")]
     extra = {"aaai_side": aaai_side, "cvf_arxiv": {p["arxiv"]: p["venue"] for p in cvf if p["arxiv"]},
              "cvf_title": {p["title_norm"]: p["venue"] for p in cvf if p["title_norm"]}}
     metrics["aaai_side_track_dois"] = len(aaai_side)

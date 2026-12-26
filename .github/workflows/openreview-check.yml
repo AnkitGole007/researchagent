@@ -1,0 +1,24 @@
+name: OpenReview token check
+
+# Run by hand once, after `gh secret set OPENREVIEW_TOKEN`. It makes one read-only call and
+# proves the token gets past OpenReview's bot check from a GitHub runner (design doc 17.21).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests pyarrow
+      - name: One read-only OpenReview call
+        env:
+          OPENREVIEW_TOKEN: ${{ secrets.OPENREVIEW_TOKEN }}
+        run: python -c "from data_pipeline.v2.sources import openreview_check; openreview_check()"

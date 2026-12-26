@@ -9,6 +9,7 @@ import gzip
 import html
 import json
 import logging
+import os
 import re
 import time
 import xml.etree.ElementTree as ET
@@ -17,7 +18,7 @@ from typing import Dict, Iterator, List, Optional
 
 import requests
 
-from .records import AAAI_SIDE_TRACK, Candidate, norm_text
+from .records import AAAI_SIDE_TRACK, VECTOR_DIM, Candidate, norm_text
 
 log = logging.getLogger(__name__)
 UA = {"User-Agent": "ResearchAgent-data-v2/0.1"}
@@ -148,7 +149,9 @@ def openalex_to_candidate(w: dict) -> Candidate:
         pub_date=w.get("publication_date") or "",
         venue=venue,
         venue_id=(psrc.get("id") or "").rsplit("/", 1)[-1],
-        venue_core=bool(psrc.get("is_core")),
+        # Core alone let in journals no other list carries (blind sample: quality 0.95 vs 1.72 with
+        # 2 or more lists, design doc 17.20), so core counts only with one more national list.
+        venue_core=bool(psrc.get("is_core")) and len(psrc.get("listed_in") or []) >= 2,
         work_type=w.get("type") or "",
         abstract_license=((w.get("best_oa_location") or {}).get("license") or primary.get("license") or "unknown"),
         field_group=(topic.get("subfield") or {}).get("display_name") or "",
@@ -196,8 +199,20 @@ S2_FIELDS = "paperId,externalIds,citationCount,embedding.specter_v2"
 
 def s2_batch(ids: List[str], api_key: str, raw_dir: Path, tag: str) -> List[Optional[dict]]:
     """Up to 500 ids ("ARXIV:..." or "DOI:...") per call, about one call a second.
-    Returns one entry per id, None where S2 has no paper."""
+    Returns one entry per id, None where S2 has no paper. "has_vector" says whether row i of
+    <tag>.npy holds its vector: vectors stay on disk, since a million Python lists need 25 GB.
+    A saved batch that asked for the same ids is reused, so a crashed build resumes."""
+    import numpy as np  # only here: the OpenReview check on a CI runner installs no numpy
     raw_dir.mkdir(parents=True, exist_ok=True)
+    saved, npy = raw_dir / f"{tag}.jsonl.gz", raw_dir / f"{tag}.npy"
+    if saved.exists() and npy.exists():
+        try:
+            with gzip.open(saved, "rt", encoding="utf-8") as f:
+                old = [json.loads(line) for line in f]
+            if [r["id"] for r in old] == ids:
+                return [r["paper"] for r in old]
+        except (EOFError, OSError, ValueError):
+            pass  # cut off mid-write: ask again
     for attempt in range(6):
         time.sleep(1.1)
         r = requests.post(S2_BATCH, params={"fields": S2_FIELDS}, json={"ids": ids},
@@ -206,11 +221,21 @@ def s2_batch(ids: List[str], api_key: str, raw_dir: Path, tag: str) -> List[Opti
             time.sleep(5 * (attempt + 1))
             continue
         r.raise_for_status()
-        out = r.json()
-        with gzip.open(raw_dir / f"{tag}.jsonl.gz", "wt", encoding="utf-8") as f:
+        body = r.json()
+        vecs = np.zeros((len(ids), VECTOR_DIM), dtype="float32")
+        out: List[Optional[dict]] = []
+        for i, p in enumerate(body):
+            slim = {k: v for k, v in (p or {}).items() if k != "embedding"}
+            vec = ((p or {}).get("embedding") or {}).get("vector")
+            if slim:
+                slim["has_vector"] = bool(vec) and len(vec) == VECTOR_DIM
+                if slim["has_vector"]:
+                    vecs[i] = vec
+            out.append(slim or None)
+        np.save(npy, vecs)
+        with gzip.open(saved, "wt", encoding="utf-8") as f:
             for i, p in zip(ids, out):
-                slim = {k: v for k, v in (p or {}).items() if k != "embedding"}
-                f.write(json.dumps({"id": i, "paper": slim or None}) + "\n")
+                f.write(json.dumps({"id": i, "paper": p}) + "\n")
         return out
     raise RuntimeError("S2 batch failed after 6 tries")
 
@@ -359,3 +384,70 @@ def cvf_papers(conf_year: str, raw_dir: Path) -> List[dict]:
         out.append({"title_norm": norm_text(html.unescape(_TAG.sub("", m.group(1))) if m else ""),
                     "arxiv": ax.group(1) if ax else "", "venue": venue})
     return out
+
+
+# ---- OpenReview, read-only (design doc 17.19 and 17.21) ----
+# Tokens carry no scopes: one can do anything its account can. So this module only ever sends
+# GET to /notes, never logs or prints a token, and the token is minted by the user in their own
+# terminal (openreview_mint_token), lasts at most 1 week, and lives outside the repository.
+OPENREVIEW = "https://api2.openreview.net"
+OPENREVIEW_TOKEN_FILE = Path.home() / ".openreview" / "token"
+
+
+def openreview_token() -> str:
+    """OPENREVIEW_TOKEN (GitHub Actions secret) first, else the file the user minted."""
+    tok = os.environ.get("OPENREVIEW_TOKEN", "").strip()
+    if not tok and OPENREVIEW_TOKEN_FILE.exists():
+        tok = OPENREVIEW_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    if not tok:
+        raise RuntimeError("no OpenReview token: run `python -m data_pipeline.v2.pipeline openreview-token` yourself")
+    return tok
+
+
+def openreview_notes(params: dict, token: str) -> dict:
+    """GET /notes and nothing else. 403 ChallengeRequired and 401 stop the run with a plain message."""
+    r = requests.get(f"{OPENREVIEW}/notes", params=params, timeout=60,
+                     headers={**UA, "Authorization": f"Bearer {token}"})
+    if r.status_code == 403 and "Challenge" in r.text:
+        raise RuntimeError("OpenReview asked for a bot-check challenge even with a token: stop, do not work around it")
+    if r.status_code == 401:
+        raise RuntimeError("OpenReview token expired or invalid: mint a new one")
+    r.raise_for_status()
+    return r.json()
+
+
+def openreview_mint_token() -> None:
+    """Run by the user in their own terminal, never by an agent. The password is read with
+    getpass, sent once to /login and never stored. Only the 1-week token is saved."""
+    import getpass
+    user = input("OpenReview email: ").strip()
+    body = {"id": user, "password": getpass.getpass("OpenReview password (hidden): "), "expiresIn": 7 * 24 * 3600}
+    r = requests.post(f"{OPENREVIEW}/login", json=body, headers=UA, timeout=60)
+    body["password"] = ""
+    r.raise_for_status()
+    j = r.json()
+    if j.get("mfaPending"):
+        methods = j.get("mfaMethods") or []
+        method = "totp" if "totp" in methods else "emailOtp" if "emailOtp" in methods else ""
+        if not method:
+            raise RuntimeError(f"this account's 2-step methods {methods} need a browser, use an authenticator app or email code")
+        if method == "emailOtp":
+            requests.post(f"{OPENREVIEW}/mfa/challenge", json={"mfaPendingToken": j["mfaPendingToken"], "method": method},
+                          headers=UA, timeout=60).raise_for_status()
+        code = getpass.getpass(f"2-step code ({method}, hidden): ").strip()
+        r = requests.post(f"{OPENREVIEW}/mfa/verify", json={"mfaPendingToken": j["mfaPendingToken"], "method": method,
+                                                            "code": code}, headers=UA, timeout=60)
+        r.raise_for_status()
+        j = r.json()
+    OPENREVIEW_TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    OPENREVIEW_TOKEN_FILE.write_text(j["token"], encoding="utf-8")
+    print(f"Token saved to {OPENREVIEW_TOKEN_FILE}. It expires in 7 days. It was not printed.")
+    print("For GitHub Actions, run this yourself:  gh secret set OPENREVIEW_TOKEN < \"%s\"" % OPENREVIEW_TOKEN_FILE)
+
+
+def openreview_check() -> None:
+    """One read call (ICLR 2025 accepted papers, 1 note) to prove the token gets past the bot check."""
+    j = openreview_notes({"content.venueid": "ICLR.cc/2025/Conference", "limit": 1}, openreview_token())
+    note = (j.get("notes") or [{}])[0]
+    print(f"OpenReview OK: ICLR 2025 accepted notes = {j.get('count')}, sample venue = "
+          f"{((note.get('content') or {}).get('venue') or {}).get('value')}")

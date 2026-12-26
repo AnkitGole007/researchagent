@@ -27,6 +27,7 @@ import re
 import time
 import unicodedata
 import uuid
+import zlib
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
@@ -162,6 +163,7 @@ class Candidate:
     abstract_license: str = "unknown"
     field_group: str = ""
     citation_count: Optional[int] = None
+    packed: bytes = b""          # abstract and authors, compressed by pack()
 
     def __post_init__(self):
         ids = {s: norm_id(s, v) for s, v in self.ids.items() if v}
@@ -169,6 +171,16 @@ class Candidate:
         if doi.startswith(ARXIV_DOI_PREFIX):
             ids.setdefault("arxiv", norm_id("arxiv", doi[len(ARXIV_DOI_PREFIX):]))
         self.ids = ids
+
+    def pack(self) -> None:
+        """Compress the two heavy fields. A 24-month build holds over a million candidates in memory."""
+        self.packed = zlib.compress(json.dumps([self.abstract, self.authors]).encode(), 1)
+        self.abstract, self.authors = "", []
+
+    def unpack(self) -> None:
+        if self.packed:
+            self.abstract, self.authors = json.loads(zlib.decompress(self.packed))
+            self.packed = b""
 
     @property
     def title_norm(self) -> str:
@@ -418,7 +430,7 @@ _COMMENT_VENUE = re.compile(r"(?<![A-Za-z])(" + "|".join(re.escape(n) for n in s
 _COMMENT_ACCEPTED = re.compile(r"accepted|to appear|published|camera[- ]ready|in proceedings", re.I)
 # Side tracks share the main venue's DBLP prefix. They stay tier 2.
 _LESSER_TRACK = re.compile(r"workshop|findings|companion|demo|poster|adjunct|extended abstract|late[- ]breaking|"
-                           r"short paper|student|doctoral|tutorial|\bWS\b|\bEA\b", re.I)
+                           r"short paper|student|doctoral|tutorial|\bWS\b|\bEA\b|\w@\s*\w", re.I)  # "AIWILD@NeurIPS'26" is a workshop
 
 
 def _top_prefix(key: str) -> str:

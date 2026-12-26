@@ -1,10 +1,10 @@
-name: Daily Corpus Pipeline
+name: Weekly Corpus Pipeline
 
 on:
-  # Cron disabled during testing phase — no need for daily/weekly corpus sync
-  # yet. Re-enable by uncommenting when ready for scheduled runs:
+  # Cron disabled during testing phase. Weekly, not daily (user, 2026-12-17).
+  # Re-enable by uncommenting when ready for scheduled runs:
   # schedule:
-  #   - cron: '0 2 * * *'  # 02:00 UTC daily
+  #   - cron: '0 6 * * 6'  # 06:00 UTC Saturday, after arXiv's last announcement of the week
   workflow_dispatch:
     inputs:
       mode:

@@ -161,7 +161,8 @@ def test_venue_rule_admits_arxiv_dblp_and_core_and_cuts_the_rest():
 
 
 def test_openalex_core_flag_is_parsed():
-    w = {"id": "W1", "display_name": "T", "primary_location": {"source": {"id": "https://openalex.org/S1", "is_core": True}}}
+    w = {"id": "W1", "display_name": "T", "primary_location": {"source": {"id": "https://openalex.org/S1", "is_core": True,
+                                                                         "listed_in": ["cwts-core", "jufo-1"]}}}
     assert openalex_to_candidate(w).venue_core
     assert not openalex_to_candidate({"id": "W2", "display_name": "T"}).venue_core
 
@@ -210,6 +211,7 @@ def test_venue_tier_from_arxiv_comments_needs_acceptance_a_year_and_a_main_track
     assert venue_tier(ax("Accepted at EACL 2026"), none)[0] == 2            # EACL is not ACL
     assert venue_tier(ax("Accepted to CHI EA 2026"), none)[0] == 2          # extended abstract
     assert venue_tier(ax("Accepted at CVPR"), none)[0] == 2                 # no year
+    assert venue_tier(ax("Accepted to AIWILD@NeurIPS'26"), none)[0] == 2   # workshop, seen in the Oct-Dec dry run
 
 
 def test_dblp_keys_keep_their_case():
@@ -254,3 +256,64 @@ def test_aaai_oai_records_and_cvf_page_parse(tmp_path):
     (tmp_path / "ICCV2025.html.gz").write_bytes(gzip.compress(b"<html>Access Denied</html>"))
     with pytest.raises(RuntimeError, match="no papers"):
         cvf_papers("ICCV2025", tmp_path)
+
+
+def test_core_flag_needs_a_second_quality_list():
+    src = lambda lists: {"id": "W1", "display_name": "T", "primary_location": {"source": {"id": "S1", "is_core": True, "listed_in": lists}}}
+    assert not openalex_to_candidate(src(["cwts-core"])).venue_core
+    assert openalex_to_candidate(src(["cwts-core", "norway-1"])).venue_core
+
+
+def test_window_months_cross_the_year():
+    from data_pipeline.v2.pipeline import _months
+    assert _months("2024-12", "2025-02") == ["2024-12", "2025-01", "2025-02"]
+    assert _months("2026-03", "2026-03") == ["2026-03"]
+
+
+def test_openreview_client_reads_only_and_stops_on_challenge(monkeypatch):
+    import pytest
+    from data_pipeline.v2 import sources
+    calls = []
+
+    class R:
+        def __init__(self, code, text): self.status_code, self.text = code, text
+        def raise_for_status(self): pass
+        def json(self): return {"count": 1, "notes": []}
+    monkeypatch.setattr(sources.requests, "get", lambda url, **kw: calls.append((url, kw)) or R(403, '{"name":"ChallengeRequiredError"}'))
+    with pytest.raises(RuntimeError, match="do not work around it"):
+        sources.openreview_notes({"limit": 1}, "tok")
+    assert calls[0][0].endswith("/notes") and calls[0][1]["headers"]["Authorization"] == "Bearer tok"
+    monkeypatch.setattr(sources.requests, "get", lambda url, **kw: R(401, ""))
+    with pytest.raises(RuntimeError, match="expired"):
+        sources.openreview_notes({}, "tok")
+    monkeypatch.setenv("OPENREVIEW_TOKEN", " from-secret ")
+    assert sources.openreview_token() == "from-secret"
+    assert "post" not in sources.openreview_notes.__code__.co_names  # the reader can only GET
+
+
+def test_packed_candidate_comes_back_whole():
+    c = Candidate(source="openalex", ids={"doi": "10.1/x"}, title="t", abstract="Größe", authors=[{"name": "A B"}])
+    c.pack()
+    assert (c.abstract, c.authors) == ("", [])
+    c.unpack()
+    assert (c.abstract, c.authors) == ("Größe", [{"name": "A B"}])
+
+
+def test_s2_batch_keeps_vectors_on_disk_and_resumes(tmp_path, monkeypatch):
+    import numpy as np
+    from data_pipeline.v2 import sources
+    calls = []
+
+    class Reply:
+        status_code = 200
+        raise_for_status = staticmethod(lambda: None)
+        json = staticmethod(lambda: [None, {"paperId": "p", "embedding": {"vector": [0.5] * 768}}])
+
+    monkeypatch.setattr(sources.time, "sleep", lambda s: None)
+    monkeypatch.setattr(sources.requests, "post", lambda *a, **k: calls.append(1) or Reply)
+    first = sources.s2_batch(["DOI:a", "DOI:b"], "k", tmp_path, "batch-0000")
+    assert first == [None, {"paperId": "p", "has_vector": True}]
+    assert np.load(tmp_path / "batch-0000.npy")[1].tolist() == [0.5] * 768
+    assert sources.s2_batch(["DOI:a", "DOI:b"], "k", tmp_path, "batch-0000") == first and len(calls) == 1
+    sources.s2_batch(["DOI:a", "DOI:c"], "k", tmp_path, "batch-0000")  # other ids: ask again
+    assert len(calls) == 2

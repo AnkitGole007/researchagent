@@ -14,6 +14,12 @@ VECTOR_DIM = 768
 TABLE_NAME = "papers"
 AUTHORS_TABLE_NAME = "authors"
 COHORT_STATS_TABLE_NAME = "cohort_stats"
+V2_TABLE_NAME = "papers_v2"
+
+
+def use_v2() -> bool:
+    """PAPERS_TABLE=papers_v2 makes the app read the v2 corpus (data-layer-v2-design.md, section 10)."""
+    return os.getenv("PAPERS_TABLE", TABLE_NAME) == V2_TABLE_NAME
 
 # Phase 4: precomputed percentile cohorts for Moneyball's h_fame/h_paper terms.
 # One row per cohort (e.g. "fame:cs|4-6", "paper:cs|13-26", plus the "|any" and
@@ -184,11 +190,13 @@ def get_or_create_authors_table(db):
 
 
 def get_or_create_cohort_stats_table(db):
-    """Open the 'cohort_stats' table if it exists, otherwise create it."""
+    """Open the 'cohort_stats' table if it exists, otherwise create it. v2 keeps its own
+    ('cohort_stats_v2'), so both corpora can sit in one database during the switch."""
+    name = COHORT_STATS_TABLE_NAME + ("_v2" if use_v2() else "")
     existing = db.list_tables().tables
-    if COHORT_STATS_TABLE_NAME in existing:
-        return db.open_table(COHORT_STATS_TABLE_NAME)
-    return db.create_table(COHORT_STATS_TABLE_NAME, schema=COHORT_STATS_SCHEMA, mode="create")
+    if name in existing:
+        return db.open_table(name)
+    return db.create_table(name, schema=COHORT_STATS_SCHEMA, mode="create")
 
 
 def query_table(table, filter: Optional[str] = None, columns: Optional[List[str]] = None):

@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from backend import main
 from backend import pipeline_core as pc
-from backend import summaries
+from backend import store, summaries
 
 PAPERS = {
     "2601.11580": "Speculative decoding speeds up LLM inference with a draft model.",
@@ -27,8 +27,8 @@ def _paper(pid):
 
 @pytest.fixture
 def api(monkeypatch):
-    summaries._cache.clear()
-    summaries._hits.clear()
+    monkeypatch.setattr(store, "_store", store.MemoryStore())
+    monkeypatch.delenv("TURNSTILE_SECRET_KEY", raising=False)
     calls = []
 
     def fake_call_llm(prompt, cfg, label="", max_output_tokens=None):

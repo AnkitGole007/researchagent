@@ -33,7 +33,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -1108,6 +1108,7 @@ def analyse_query(
     openrouter_api_key: Optional[str] = None,
     openrouter_model: str = QIL_OPENROUTER_MODEL,
     groq_fallback_model: str = QIL_GROQ_FALLBACK_MODEL,
+    paid_call_allowed: Callable[[], bool] = lambda: True,
 ) -> StructuredQuery:
     """
     Analyse a raw research brief and return a :class:`StructuredQuery`.
@@ -1133,6 +1134,9 @@ def analyse_query(
         OpenRouter model name (default: env QIL_OPENROUTER_MODEL, else deepseek/deepseek-v4.1-flash).
     groq_fallback_model : str
         Second Groq tier (default: env QIL_GROQ_FALLBACK_MODEL, else openai/gpt-oss-120b).
+    paid_call_allowed : callable
+        Asked just before the paid OpenRouter tier runs. The app passes the
+        overflow budget check (backend/limits.py); False skips to rules.
     """
     if not brief or not brief.strip():
         logger.debug("[QIL] Empty brief — returning empty StructuredQuery")
@@ -1375,9 +1379,6 @@ def analyse_query(
         return sq
 
     # ── LLM tiers ─────────────────────────────────────────────────────────────
-    # ponytail: no spend check on the DeepSeek tier yet. The overflow budget
-    # ($0.35/day) arrives with L12's Firestore counters. Until then the
-    # OpenRouter key limit is the only cap.
     groq_key = (groq_api_key or os.getenv("GROQ_API_KEY", "")).strip()
     or_key = (openrouter_api_key or os.getenv("OPENROUTER_API_KEY", "")).strip()
     tiers = []
@@ -1388,7 +1389,8 @@ def analyse_query(
                       lambda: _call_groq_llm(brief, groq_key, groq_fallback_model)))
     if or_key:
         tiers.append(("llm_openrouter", openrouter_model,
-                      lambda: _call_openrouter_llm(brief, or_key, openrouter_model)))
+                      lambda: _call_openrouter_llm(brief, or_key, openrouter_model)
+                      if paid_call_allowed() else (None, "overflow budget spent")))
 
     for source, model, call in tiers:
         raw, err = call()

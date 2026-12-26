@@ -147,6 +147,7 @@ def _to_paper_out(p: "pc.Paper", rank: int) -> PaperOut:
         authors=p.authors or [],
         venue=p.venue,
         abstract=p.abstract,
+        source=p.source,
         arxiv_url=p.arxiv_url,
         pdf_url=p.pdf_url,
         # Whole number for display; ranking already used the unrounded score.

@@ -7,9 +7,15 @@ main.py): F-02 already proved this pipeline works end-to-end against the real
 corpus, so there's nothing to demo a mock in place of.
 
 Run (dev):  uvicorn backend.main:app --reload --port 8000
+
+SERVICE_ROLE=light runs the same image as the small summary service (launch
+plan L12): no corpus, no search route, summaries read result papers that the
+main service stored in Firestore.
 """
 import asyncio
 import json
+import logging
+import os
 import pathlib
 from datetime import datetime, timezone
 
@@ -18,21 +24,27 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from . import limits
 from . import pipeline_core as pc
 from . import summaries
-from .models import SearchRequest, Stage, SummaryOut, SummaryRequest
+from .models import PassRequest, SearchRequest, Stage, SummaryOut, SummaryRequest
 from .runner import STAGE_NAMES, _make_llm_config, pipeline_events
+from .store import get_store
 
 app = FastAPI(title="Research Agent API", version="0.3.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    # CORS_ORIGINS lets the main service's page call the small summary service.
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"]
+    + [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()],
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 _SENTINEL = object()
+LIGHT = os.getenv("SERVICE_ROLE") == "light"
+RESULT_CACHE_ENABLED = os.getenv("RESULT_CACHE_ENABLED", "true").lower() not in ("0", "false", "no")
 
 
 def _sse(payload) -> str:
@@ -44,12 +56,16 @@ def _sse(payload) -> str:
 @app.on_event("startup")
 def _warm_corpus() -> None:
     """Sync build_meta.json (freshness tracking) and warm the model caches in the background."""
+    if LIGHT:
+        return  # the small service never loads the corpus
     import threading
     threading.Thread(target=pc.download_corpus_artifacts, daemon=True).start()
 
 
 @app.get("/api/health")
 def health():
+    if LIGHT:
+        return {"status": "ok", "role": "light"}
     table = pc.get_lancedb_table()
     meta = pc.read_build_meta()
 
@@ -81,9 +97,73 @@ def stages():
     return [Stage(n=str(i + 1), name=name) for i, name in enumerate(STAGE_NAMES)]
 
 
+def _client_ip(request: Request) -> str:
+    """Rightmost X-Forwarded-For entry: the one Google's front end appends.
+    The leftmost is whatever the client wrote (launch plan guard "Client IP")."""
+    forwarded = request.headers.get("x-forwarded-for", "")
+    return forwarded.split(",")[-1].strip() or (request.client.host if request.client else "unknown")
+
+
+def _require_pass(request: Request, ip: str) -> None:
+    if not limits.pass_ok(request.headers.get("x-human-pass"), ip):
+        raise HTTPException(403, "Please complete the human check, then try again.")
+
+
+@app.get("/api/config")
+def config():
+    """Runtime settings for the page, so one built frontend serves every deploy."""
+    return {
+        "turnstile_site_key": os.getenv("TURNSTILE_SITE_KEY", "") if limits.turnstile_enabled() else "",
+        "summary_url": os.getenv("SUMMARY_URL", ""),
+    }
+
+
+@app.post("/api/pass")
+def human_pass(req: PassRequest, request: Request):
+    """Trade a Turnstile token for an hour-long signed pass (backend/limits.py)."""
+    if not limits.turnstile_enabled():
+        return {"pass": None}
+    value = limits.issue_pass(req.token, _client_ip(request))
+    if value is None:
+        raise HTTPException(403, "Human check failed. Please try again.")
+    return {"pass": value}
+
+
+def _store_result(key, done: dict) -> None:
+    summaries.remember_papers(done.get("papers") or [])
+    if key:
+        try:
+            get_store().put("results", key, done, limits.RESULT_CACHE_TTL_S)
+        except Exception as e:  # noqa: BLE001 - a missed cache write only costs a rerun
+            logging.error("[cache] result write failed: %s", e)
+
+
+def _cached_result(key):
+    try:
+        return get_store().get("results", key)
+    except Exception:  # noqa: BLE001 - treat a store error as a miss
+        return None
+
+
 @app.post("/api/search")
-async def search(req: SearchRequest):
+async def search(req: SearchRequest, request: Request):
+    if LIGHT:
+        raise HTTPException(404, "Search runs on the main service.")
+    ip = _client_ip(request)
+    _require_pass(request, ip)
+    key = limits.result_key(req) if RESULT_CACHE_ENABLED else None
+    cached = await asyncio.to_thread(_cached_result, key) if key else None
+    if cached is None:
+        # Cached results stay available past every limit: they cost no LLM
+        # call and no CrossEncoder run (launch plan guard "Rate and spend limits").
+        refusal = await asyncio.to_thread(limits.search_refusal, ip)
+        if refusal:
+            raise HTTPException(429, refusal)
+
     async def event_stream():
+        if cached is not None:
+            yield _sse({**cached, "from_cache": True})
+            return
         gen = pipeline_events(req)
         try:
             while True:
@@ -92,6 +172,8 @@ async def search(req: SearchRequest):
                 ev = await asyncio.to_thread(next, gen, _SENTINEL)
                 if ev is _SENTINEL:
                     break
+                if ev.get("type") == "done":
+                    await asyncio.to_thread(_store_result, key, ev)
                 yield _sse(ev)
         except Exception as exc:
             yield _sse({"type": "error", "message": str(exc)})
@@ -102,20 +184,15 @@ async def search(req: SearchRequest):
     )
 
 
-def _client_ip(request: Request) -> str:
-    """Rightmost X-Forwarded-For entry: the one Google's front end appends.
-    The leftmost is whatever the client wrote (launch plan guard "Client IP")."""
-    forwarded = request.headers.get("x-forwarded-for", "")
-    return forwarded.split(",")[-1].strip() or (request.client.host if request.client else "unknown")
-
-
 @app.post("/api/summary", response_model=SummaryOut)
 def summary(req: SummaryRequest, request: Request):
     """On-demand summary for one paper (launch plan L4). Plain def, so FastAPI
     runs it in its thread pool and the LLM call never blocks the event loop."""
-    if not summaries.allow(_client_ip(request)):
-        raise HTTPException(429, f"Summary limit reached ({summaries.PER_IP_PER_HOUR} an hour). Try again later.")
-    paper = pc.get_paper(req.arxiv_id)
+    ip = _client_ip(request)
+    _require_pass(request, ip)
+    if not limits.summary_allowed(ip):
+        raise HTTPException(429, f"Summary limit reached ({limits.SUMMARIES_PER_IP_HOUR} an hour). Try again later.")
+    paper = summaries.find_paper(req.arxiv_id)
     if paper is None:
         raise HTTPException(404, "Unknown paper id.")
     user_cfg = _make_llm_config(req) if req.provider != "basic" else None

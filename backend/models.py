@@ -36,12 +36,13 @@ class PaperOut(BaseModel):
     """One ranked paper as rendered by a result card."""
 
     rank: int
-    arxiv_id: str
+    arxiv_id: str  # the paper's key in the table: an arXiv or s2: id, or a work_id on papers_v2
     title: str
     authors: List[str]
     venue: Optional[str] = None
     abstract: str
-    arxiv_url: str
+    source: Optional[str] = None  # where the abstract came from, shown next to it
+    arxiv_url: str  # best link we have: arXiv, else DOI, else OpenAlex
     pdf_url: Optional[str] = None
     score: float  # -1 for either sentinel below (too_new or gated) -- never a real negative score
     too_new: bool
@@ -120,6 +121,10 @@ class SummaryRequest(BaseModel):
     model: Optional[str] = None
 
 
+class PassRequest(BaseModel):
+    token: str = Field(..., max_length=4096, description="Cloudflare Turnstile token")
+
+
 class SummaryOut(BaseModel):
     arxiv_id: str
     summary: Optional[str] = None  # None when every source failed
@@ -135,6 +140,7 @@ class DoneEvent(BaseModel):
     total_seconds: float
     provider: Provider
     tier: Tier = "basic"
+    from_cache: bool = False  # served from the 24-hour result cache (launch plan L12)
     ranked_by: str = Field("rules", description="Model id that ranked the papers, or \"rules\" for the no-LLM heuristic")
     query_understanding: Optional[QueryUnderstanding] = None
 

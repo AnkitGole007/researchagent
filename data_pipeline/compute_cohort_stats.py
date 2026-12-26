@@ -14,6 +14,7 @@ cohort distributions shift slowly, so this doesn't need to run per-search.
 Usage:
     python data_pipeline/compute_cohort_stats.py --local <path>
     python data_pipeline/compute_cohort_stats.py   # R2
+    PAPERS_TABLE=papers_v2 reads the v2 tables and writes cohort_stats_v2
 """
 import argparse
 import json
@@ -29,7 +30,7 @@ if _root not in sys.path:
     sys.path.insert(0, _root)
 
 from data_pipeline.schema import (
-    connect_lancedb, get_or_create_papers_table, get_or_create_cohort_stats_table, query_table,
+    V2_TABLE_NAME, connect_lancedb, get_or_create_papers_table, get_or_create_cohort_stats_table, query_table, use_v2,
 )
 from backend.pipeline_core import author_count_bucket, age_bucket_label, classify_field_group
 
@@ -40,11 +41,23 @@ def _sorted_histogram(counter: Counter) -> List[List[int]]:
     return [[int(v), int(c)] for v, c in sorted(counter.items())]
 
 
-def compute_cohorts(papers_table) -> Dict[str, dict]:
-    df = query_table(
-        papers_table,
-        columns=["author_count", "max_author_citations", "citation_count", "submitted_date", "fields_of_study"],
-    )
+def load_v2_rows(db):
+    """papers_v2 joined to paper_signals, under the column names compute_cohorts reads."""
+    papers = query_table(db.open_table(V2_TABLE_NAME), columns=["work_id", "author_count", "pub_date"])
+    signals = query_table(db.open_table("paper_signals"), columns=["work_id", "citation_count", "max_author_citations"])
+    df = papers.merge(signals, on="work_id", how="left")
+    df["submitted_date"] = df.pop("pub_date").astype(str)
+    df[["citation_count", "max_author_citations"]] = df[["citation_count", "max_author_citations"]].fillna(0)
+    df["fields_of_study"] = "[]"
+    return df
+
+
+def compute_cohorts(papers_table, df=None) -> Dict[str, dict]:
+    if df is None:
+        df = query_table(
+            papers_table,
+            columns=["author_count", "max_author_citations", "citation_count", "submitted_date", "fields_of_study"],
+        )
     if df.empty:
         return {}
 
@@ -123,11 +136,11 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     db = connect_lancedb(args.local)
-    papers_table = get_or_create_papers_table(db)
+    papers_table = db.open_table(V2_TABLE_NAME) if use_v2() else get_or_create_papers_table(db)
     stats_table = get_or_create_cohort_stats_table(db)
 
     logger.info("Computing cohort stats from %d papers...", papers_table.count_rows())
-    cohorts = compute_cohorts(papers_table)
+    cohorts = compute_cohorts(papers_table, load_v2_rows(db) if use_v2() else None)
     written = write_cohort_stats(stats_table, cohorts)
     logger.info("Cohort stats complete: %d cohorts written.", written)
 

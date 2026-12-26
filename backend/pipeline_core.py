@@ -123,6 +123,17 @@ CLASSIC_AGE_PERCENTILE = 10.0
 INFLUENTIAL_FAME_PERCENTILE = 90.0
 
 
+def _date_where(start: Optional[str] = None, end: Optional[str] = None) -> str:
+    """Date window clause (ISO days, inclusive) for whichever papers table is in use."""
+    from data_pipeline.schema import use_v2
+    if use_v2():  # pub_date is a real date column
+        parts = [start and f"pub_date >= date '{start}'", end and f"pub_date <= date '{end}'"]
+    else:
+        end_of_day = "T23:59:59" if start else ""  # "classic" (no start) has always compared the bare day
+        parts = [start and f"submitted_date >= '{start}'", end and f"submitted_date <= '{end}{end_of_day}'"]
+    return " AND ".join(p for p in parts if p)
+
+
 def _classic_date_cutoff(target_percentile: float = CLASSIC_AGE_PERCENTILE) -> Optional[str]:
     """
     Corpus-relative cutoff for "classic": the date at/below which the oldest
@@ -139,6 +150,8 @@ def _classic_date_cutoff(target_percentile: float = CLASSIC_AGE_PERCENTILE) -> O
     if total == 0:
         return None
     target = total * target_percentile / 100
+    from data_pipeline.schema import use_v2
+    dated = "" if use_v2() else " AND submitted_date != ''"  # v2 has no blank dates, only nulls, which never match
 
     # count(days_back) is monotonically NON-INCREASING as days_back grows (an
     # older cutoff can only match the same or fewer rows) -- want the LARGEST
@@ -151,7 +164,7 @@ def _classic_date_cutoff(target_percentile: float = CLASSIC_AGE_PERCENTILE) -> O
     while lo <= hi:
         mid = (lo + hi) // 2
         cutoff = (datetime.now() - timedelta(days=mid)).strftime("%Y-%m-%d")
-        count = table.count_rows(filter=f"submitted_date <= '{cutoff}' AND submitted_date != ''")
+        count = table.count_rows(filter=_date_where(end=cutoff) + dated)
         if count >= target:
             result_days = mid
             lo = mid + 1
@@ -215,6 +228,11 @@ def resolve_quality_lancedb_filter(quality_modifier: str) -> Optional[str]:
       corpus, not landmark pre-2019 papers, because the corpus cannot serve
       those at all under the current retention design.
     """
+    from data_pipeline.schema import use_v2
+    if use_v2() and quality_modifier in ("influential", "emerging"):
+        # papers_v2 holds no citation or fame value to filter on yet (fame_tier and
+        # citation_tier are empty). The modifier still sets the Moneyball weights.
+        return None
     if quality_modifier == "influential":
         stats = load_cohort_stats()
         cohort = stats.get("fame:global|any")
@@ -224,7 +242,7 @@ def resolve_quality_lancedb_filter(quality_modifier: str) -> Optional[str]:
         return f"max_author_citations >= {threshold}"
     if quality_modifier == "classic":
         cutoff = _cached_classic_date_cutoff()
-        return f"submitted_date <= '{cutoff}'" if cutoff else None
+        return _date_where(end=cutoff) if cutoff else None
     return QUALITY_LANCEDB_FILTERS.get(quality_modifier)
 
 # QIL quality_modifier -> Moneyball weight override (B1, Job 2). "recent" uses an
@@ -476,6 +494,7 @@ def _check_corpus_freshness(state: Optional[Dict[str, Any]] = None) -> None:
         if old_etag:
             logging.info("[corpus] New corpus data available — refreshing (LanceDB reconnects lazily)...")
             _get_lancedb_table_cached.cache_clear()
+            _signals_table.cache_clear()
 
         state["_corpus_etag"] = new_etag
         state["_freshness_checked_at"] = now
@@ -642,15 +661,64 @@ def count_papers_in_range(start_date: date, end_date: date) -> int:
     table = get_lancedb_table()
     if table is None:
         return 0
-    where_str = (
-        f"submitted_date >= '{start_date.isoformat()}' AND "
-        f"submitted_date <= '{end_date.isoformat()}T23:59:59'"
-    )
+    where_str = _date_where(start_date.isoformat(), end_date.isoformat())
     try:
         return table.count_rows(filter=where_str)
     except Exception as exc:
         logging.error("[count_papers_in_range] Query failed: %s", exc)
         return 0
+
+
+def _hydrate_v2(hits: List["_Stage1Hit"], table) -> List[Paper]:
+    """hydrate_papers for papers_v2: rows are keyed by work_id, which Paper.arxiv_id carries,
+    and citation counts come from the paper_signals side table."""
+    from data_pipeline.schema import _escape_sql
+
+    where = "work_id IN (" + ", ".join(f"'{_escape_sql(h.arxiv_id)}'" for h in hits) + ")"
+    cols = ["work_id", "arxiv_id", "doi", "openalex_id", "title", "abstract", "abstract_source",
+            "authors", "author_count", "venue", "pub_date", "arxiv_categories"]
+    try:
+        rows = {r["work_id"]: r for r in table.search().where(where).select(cols).limit(len(hits)).to_list()}
+    except Exception as exc:
+        logging.error("[hydrate_papers] Query failed: %s", exc)
+        return []
+    try:
+        cited = {r["work_id"]: r["citation_count"] for r in _signals_table().search().where(where)
+                 .select(["work_id", "citation_count"]).limit(len(hits)).to_list()}
+    except Exception as exc:
+        logging.warning("[hydrate_papers] paper_signals unavailable: %s", exc)
+        cited = {}
+
+    papers: List[Paper] = []
+    for h in hits:
+        r = rows.get(h.arxiv_id)
+        if r is None:
+            continue
+        arxiv_id = r["arxiv_id"]
+        papers.append(Paper(
+            arxiv_id=h.arxiv_id,
+            title=r["title"],
+            authors=[a["name"] for a in json.loads(r["authors"] or "[]")],
+            email_domains=[],
+            abstract=r["abstract"],
+            submitted_date=_parse_submitted_date(r["pub_date"]),
+            pdf_url=f"https://arxiv.org/pdf/{arxiv_id}" if arxiv_id else "",
+            arxiv_url=(f"https://arxiv.org/abs/{arxiv_id}" if arxiv_id
+                       else f"https://doi.org/{r['doi']}" if r["doi"]
+                       else f"https://openalex.org/{r['openalex_id']}"),
+            venue=r["venue"] or None,
+            source={"arxiv": "arXiv", "openalex": "OpenAlex"}.get(r["abstract_source"], r["abstract_source"]) or None,
+            retrieval_source=h.retrieval_source,
+            bm25_rank=h.bm25_rank,
+            faiss_rank=h.faiss_rank,
+            rrf_score=h.rrf_score,
+            semantic_relevance=h.semantic_relevance,
+            citation_count=int(cited.get(h.arxiv_id) or 0),
+            author_count=int(r["author_count"] or 0) or 1,
+            fields_of_study=list(r["arxiv_categories"] or []),
+            enriched_at="",  # no author-fame data in v2 yet
+        ))
+    return papers
 
 
 def hydrate_papers(hits: List["_Stage1Hit"]) -> List[Paper]:
@@ -665,7 +733,10 @@ def hydrate_papers(hits: List["_Stage1Hit"]) -> List[Paper]:
     if table is None:
         return []
 
-    from data_pipeline.schema import _escape_sql, query_table
+    from data_pipeline.schema import _escape_sql, query_table, use_v2
+
+    if use_v2():
+        return _hydrate_v2(hits, table)
 
     id_list = ", ".join(f"'{_escape_sql(h.arxiv_id)}'" for h in hits)
     cols = [
@@ -924,12 +995,21 @@ def _get_lancedb_table_cached():
     """Connect to LanceDB (R2 via env vars, or local CORPUS_DATA_DIR) and return the papers table."""
     local_path = os.environ.get("CORPUS_DATA_DIR") or None
     try:
-        from data_pipeline.schema import connect_lancedb, get_or_create_papers_table
+        from data_pipeline.schema import V2_TABLE_NAME, connect_lancedb, get_or_create_papers_table, use_v2
         db = connect_lancedb(local_path)
+        if use_v2():
+            return db.open_table(V2_TABLE_NAME)  # never created here: the v2 pipeline owns it
         return get_or_create_papers_table(db)
     except Exception as exc:
         logging.error("[LanceDB] Connection failed: %s", exc)
         return None
+
+
+@lru_cache(maxsize=1)
+def _signals_table():
+    """v2's fast-changing values (citation counts), one row per work_id."""
+    from data_pipeline.schema import connect_lancedb
+    return connect_lancedb(os.environ.get("CORPUS_DATA_DIR") or None).open_table("paper_signals")
 
 
 def get_lancedb_table():
@@ -1081,16 +1161,19 @@ def _lancedb_hybrid_stage1(
         no re-encoding needed. `vector` is dropped from both arms' projection
         (2.6) -- confirmed excludable on this LanceDB version (Phase 0, 0.2).
     """
+    from data_pipeline.schema import use_v2
+    v2 = use_v2()
+    id_col = "work_id" if v2 else "arxiv_id"
     fts_ranks: Dict[str, int] = {}
     vec_ranks: Dict[str, int] = {}
     vec_distances: Dict[str, float] = {}
 
     try:
-        fts_q = table.search(fts_query, query_type="fts").select(["arxiv_id"]).limit(search_k)
+        fts_q = table.search(fts_query, query_type="fts").select([id_col]).limit(search_k)
         if extra_where:
             fts_q = fts_q.where(extra_where)
         for rank, row in enumerate(fts_q.to_list(), start=1):
-            aid = row.get("arxiv_id")
+            aid = row.get(id_col)
             if aid and aid not in fts_ranks:
                 fts_ranks[aid] = rank
     except Exception as exc:
@@ -1098,18 +1181,23 @@ def _lancedb_hybrid_stage1(
 
     if q_vec is not None:
         try:
-            vec_where = "has_embedding = true"
+            vec_where = "has_vector = true" if v2 else "has_embedding = true"
             if extra_where:
-                vec_where = f"has_embedding = true AND ({extra_where})"
+                vec_where = f"{vec_where} AND ({extra_where})"
+            vec_q = table.search(q_vec.tolist(), query_type="vector")
+            if v2:
+                # IVF_PQ defaults find 56% of the true top 200, these find 92% (design doc 17.25).
+                # refine_factor reads full vectors, so v2 needs a local copy, not R2.
+                vec_q = vec_q.distance_type("cosine").nprobes(60).refine_factor(5)
             vec_rows = (
-                table.search(q_vec.tolist(), query_type="vector")
+                vec_q
                 .where(vec_where, prefilter=True)
-                .select(["arxiv_id"])
+                .select([id_col])
                 .limit(search_k)
                 .to_list()
             )
             for rank, row in enumerate(vec_rows, start=1):
-                aid = row.get("arxiv_id")
+                aid = row.get(id_col)
                 if aid and aid not in vec_ranks:
                     vec_ranks[aid] = rank
                     dist = row.get("_distance")
@@ -1343,10 +1431,12 @@ def select_embedding_candidates(
                     groq_key = llm_config.api_key.strip()
                 or_key = _get_secret("OPENROUTER_API_KEY")
 
+                from . import limits
                 sq = analyse_query(
                     brief=query_brief,
                     groq_api_key=groq_key or None,
                     openrouter_api_key=or_key or None,
+                    paid_call_allowed=lambda: limits.spend("overflow", limits.COST_USD["qil_deepseek"]),
                 )
                 qil_cache[_qil_cache_key] = sq
 
@@ -1399,10 +1489,7 @@ def select_embedding_candidates(
     fts_query_str = bm25_query if bm25_query else query_brief
     lancedb_table = get_lancedb_table()
 
-    ui_date_where = (
-        f"submitted_date >= '{start_date.isoformat()}' AND "
-        f"submitted_date <= '{end_date.isoformat()}T23:59:59'"
-    )
+    ui_date_where = _date_where(start_date.isoformat(), end_date.isoformat())
     quality_where = resolve_quality_lancedb_filter(sq.quality_modifier) if sq else None
     if quality_where:
         emit(f"⏱ Stage 1: quality filter active — `{quality_where}`")
@@ -1809,7 +1896,12 @@ def compute_impact(
     fame_weight = weights["weight_fame"] * max(0.0, 1 - age_days / FAME_DECAY_DAYS)
 
     fame_cohort = _lookup_cohort("fame", fg, author_count_bucket(paper.author_count))
-    fame_present = fame_weight > 0 and fame_cohort is not None
+    # A cohort where nobody has a value (papers_v2 today) says nothing about fame: every
+    # paper would sit at the 50th percentile and be told its authors have "prior traction".
+    fame_present = (
+        fame_weight > 0 and fame_cohort is not None
+        and _cohort_frac_zero(fame_cohort["histogram"], fame_cohort["n"]) < 1.0
+    )
 
     paper_cohort = _lookup_cohort("paper", fg, age_bucket_label(age_days))
     paper_present = (

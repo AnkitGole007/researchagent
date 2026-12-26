@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { streamSearch, fetchSummary } from "./api";
+import { streamSearch, fetchSummary, fetchConfig, requestPass, setSummaryBase } from "./api";
 
 // Pipeline stages — labels for the loader and the "How it works" panel.
 // (Detail strings are also streamed live from the backend per stage.)
@@ -200,7 +200,14 @@ function Card({ p, i, byok, onSummary }) {
             Abstract <Chev open={showAbstract} s={12}/>
           </button>
           {showAbstract && (
-            <p style={{ fontSize:13, lineHeight:1.7, color:"var(--fg)", margin:"10px 0 0", opacity:0.85, animation:"up 0.2s ease" }}>{p.abstract}</p>
+            <>
+              <p style={{ fontSize:13, lineHeight:1.7, color:"var(--fg)", margin:"10px 0 0", opacity:0.85, animation:"up 0.2s ease" }}>{p.abstract}</p>
+              {p.source && (
+                <div style={{ fontSize:10, color:"var(--dim)", marginTop:6 }}>
+                  Abstract from {p.source}. <a href={p.arxiv} target="_blank" rel="noopener noreferrer" style={{ color:"var(--teal)" }}>View source page</a>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
@@ -468,8 +475,36 @@ export default function App() {
     fetch("/api/health").then(r => r.json()).then(setHealth).catch(() => {});
   }, []);
 
+  // Turnstile (launch plan L12). Off when the server has no site key. The
+  // widget stays hidden unless Cloudflare wants an interaction; a passed check
+  // is traded for an hour-long server pass, renewed at 50 minutes.
+  const [humanReady, setHumanReady] = useState(true);
+  useEffect(() => {
+    fetchConfig().then((cfg) => {
+      setSummaryBase(cfg.summary_url);
+      if (!cfg.turnstile_site_key) return;
+      setHumanReady(false);
+      const s = document.createElement("script");
+      s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+      s.onload = () => {
+        const id = window.turnstile.render("#turnstile-box", {
+          sitekey: cfg.turnstile_site_key,
+          appearance: "interaction-only",
+          callback: async (token) => {
+            const ok = await requestPass(token);
+            setHumanReady(ok);
+            if (ok) setTimeout(() => window.turnstile.reset(id), 50 * 60 * 1000);
+            else setError("The human check failed. Reload the page to try again.");
+          },
+          "error-callback": () => setError("The human check could not run. Reload the page to try again."),
+        });
+      };
+      document.head.appendChild(s);
+    });
+  }, []);
+
   const needsKey = provider !== "basic" && provider !== "ollama_local";
-  const canSearch = q.trim() && (!needsKey || apiKey.trim());
+  const canSearch = q.trim() && humanReady && (!needsKey || apiKey.trim());
   // BYOK fields for on-demand summaries; empty for the free path.
   const byok = provider === "basic" ? {} : {
     provider, api_key: needsKey ? apiKey : null, model: model || MODELS[provider][0] || "",
@@ -531,7 +566,7 @@ export default function App() {
       md += `- **Attention score:** ${p.tooNew ? "Too new to rate" : p.gated ? "Ranked by relevance (not enough citation signal yet)" : p.score}\n`;
       md += `- **Focus:** ${p.focus}\n`;
       md += `- **Relevance:** ${(p.rel*100).toFixed(0)}%\n`;
-      md += `- **arXiv:** ${p.arxiv}\n\n`;
+      md += `- **Link:** ${p.arxiv}\n\n`;
       if (p.summary) md += `**Summary:** ${p.summary}\n\n`;
       md += `**Abstract:** ${p.abstract}\n\n`;
       md += `**Why this ranking:**\n`;
@@ -551,6 +586,7 @@ export default function App() {
 
   return (
     <div className="app-root" data-theme={theme} style={{ minHeight:"100vh", background:"var(--cream)", color:"var(--fg)", fontFamily:"var(--sans)" }}>
+      <div id="turnstile-box" style={{ position:"fixed", bottom:12, left:"50%", transform:"translateX(-50%)", zIndex:50 }}/>
       <style>{`
         @import url('https://fonts.googleapis.com/css2?family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400&family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap');
         :root {
@@ -721,7 +757,7 @@ export default function App() {
       {/* ── ABOUT DRAWER ── */}
       <Drawer open={about} onClose={() => setAbout(false)} title="About" width={340}>
         <p style={{ fontSize:14, lineHeight:1.7, color:"var(--fg)", marginBottom:20 }}>
-          Research Agent searches a pre-built corpus of <strong>385,000+ papers</strong> using a hybrid LanceDB retrieval pipeline, then ranks them by early attention and explains each one in plain English.
+          Research Agent searches a pre-built corpus of <strong>{health?.corpus_size ? health.corpus_size.toLocaleString("en-US") : "385,000+"} papers</strong> using a hybrid LanceDB retrieval pipeline, then ranks them by early attention and explains each one in plain English.
         </p>
 
         <div style={{ background:"var(--teal-soft)", borderRadius:12, padding:16, marginBottom:22 }}>
@@ -873,7 +909,7 @@ export default function App() {
                 Free · Open source · No sign-up · No tracking
               </p>
               <div style={{ display:"inline-flex", gap:6, flexWrap:"wrap", justifyContent:"center" }}>
-                {["arXiv","Semantic Scholar","Moneyball Engine"].map((t,i) => (
+                {["arXiv","OpenAlex","Semantic Scholar","Moneyball Engine"].map((t,i) => (
                   <span key={i} style={{ fontSize:10, color:"var(--teal)", background:"var(--teal-soft)", padding:"3px 10px", borderRadius:20, fontWeight:500 }}>{t}</span>
                 ))}
               </div>
@@ -904,6 +940,7 @@ export default function App() {
                     <span>{primaryCount} primary, {secondaryCount} secondary</span>
                     <span style={{opacity:0.3}}>·</span>
                     <span>ranked by early attention</span>
+                    {meta?.from_cache && (<><span style={{opacity:0.3}}>·</span><span>saved result from the last 24 hours</span></>)}
                     {meta?.ranked_by && (
                       <>
                         <span style={{opacity:0.3}}>·</span>

@@ -17,12 +17,44 @@ function normalizePaper(p) {
   };
 }
 
+// Signed pass from POST /api/pass (Turnstile, launch plan L12), sent on every
+// search and summary. Null while Turnstile is off.
+let humanPass = null;
+// Base URL of the small summary service; "" means this server.
+let summaryBase = "";
+export function setSummaryBase(url) { summaryBase = url || ""; }
+const guardHeaders = () => (humanPass ? { "X-Human-Pass": humanPass } : {});
+
+// FastAPI puts the reason for a 403 or 429 in `detail`.
+async function errorText(resp) {
+  try { return (await resp.json()).detail || `Server error (HTTP ${resp.status})`; }
+  catch { return `Server error (HTTP ${resp.status})`; }
+}
+
+export async function fetchConfig() {
+  try { return await (await fetch("/api/config")).json(); }
+  catch { return {}; }
+}
+
+export async function requestPass(token) {
+  try {
+    const resp = await fetch("/api/pass", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token }),
+    });
+    if (!resp.ok) return false;
+    humanPass = (await resp.json()).pass;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function streamSearch(req, { onStage, onDone, onError }) {
   let resp;
   try {
     resp = await fetch("/api/search", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...guardHeaders() },
       body: JSON.stringify(req),
     });
   } catch (e) {
@@ -31,7 +63,7 @@ export async function streamSearch(req, { onStage, onDone, onError }) {
   }
 
   if (!resp.ok || !resp.body) {
-    onError?.(`Server error (HTTP ${resp.status})`);
+    onError?.(await errorText(resp));
     return;
   }
 
@@ -74,9 +106,9 @@ export async function streamSearch(req, { onStage, onDone, onError }) {
 // Returns { status, summary, model }; summary is null when none could be made.
 export async function fetchSummary(arxiv_id, byok = {}) {
   try {
-    const resp = await fetch("/api/summary", {
+    const resp = await fetch(`${summaryBase}/api/summary`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...guardHeaders() },
       body: JSON.stringify({ arxiv_id, ...byok }),
     });
     const body = resp.ok ? await resp.json() : {};

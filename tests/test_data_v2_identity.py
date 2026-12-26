@@ -124,6 +124,14 @@ def test_short_titles_and_missing_authors_never_match_on_title():
     assert r.resolve(Candidate(source="openalex", ids={"openalex": "W13"}, title="Robust learning for graph data", pub_date="2026-03-01")) != b
 
 
+def test_openalex_first_of_month_dates_are_not_exact():
+    got = [openalex_to_candidate({"publication_date": d}).date_precision for d in ("2026-01-01", "2026-05-01", "2026-05-02")]
+    assert got == ["year", "month", "day"]
+    ax = Candidate(source="arxiv", ids={"arxiv": "2601.00001"}, title="T", pub_date="2026-01-01")
+    oa = openalex_to_candidate({"publication_date": "2026-01-01", "display_name": "T"})
+    assert canonical("w", [oa, ax], "now")["date_precision"] == "day"  # arXiv's own date is exact
+
+
 def test_openalex_blocked_source_is_flagged_by_primary_location():
     from data_pipeline.v2.records import is_blocked
     w = {"id": "W1", "display_name": "T", "primary_location": {"source": {"id": "https://openalex.org/S4306400562"}}}

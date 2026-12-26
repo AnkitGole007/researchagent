@@ -126,6 +126,13 @@ def abstract_from_inverted(inv: Optional[Dict[str, List[int]]]) -> str:
     return " ".join(pos[i] for i in sorted(pos))
 
 
+def openalex_date_precision(d: str) -> str:
+    """OpenAlex writes a year-only date as January 1 and a month-only date as the 1st. In the 24-month
+    build 69,698 works sat on January 1, and 45,188 on another 1st where about 9,700 were expected.
+    A true 1st of the month is marked too coarse, which is the safe side."""
+    return "year" if d.endswith("-01-01") else "month" if d.endswith("-01") else "day"
+
+
 def openalex_to_candidate(w: dict) -> Candidate:
     arxiv_id = ""
     for loc in w.get("locations") or []:
@@ -147,6 +154,7 @@ def openalex_to_candidate(w: dict) -> Candidate:
                   "openalex_author_id": ((a.get("author") or {}).get("id") or "").rsplit("/", 1)[-1]}
                  for a in w.get("authorships") or []],
         pub_date=w.get("publication_date") or "",
+        date_precision=openalex_date_precision(w.get("publication_date") or ""),
         venue=venue,
         venue_id=(psrc.get("id") or "").rsplit("/", 1)[-1],
         # Core alone let in journals no other list carries (blind sample: quality 0.95 vs 1.72 with

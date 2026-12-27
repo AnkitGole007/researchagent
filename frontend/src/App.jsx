@@ -7,7 +7,7 @@ import { streamSearch, fetchSummary, fetchConfig, requestPass, setSummaryBase } 
 // STAGE_NAMES), not copied from the reference repo's stale 6-stage BM25/FAISS
 // loader — see docs/PLAN.md's F-01..F-06 "Critical mismatch" note.
 const STEPS = [
-  { n:"1", name:"Fetch & Filter", d:"385K+ papers → date window", t:"0.5s" },
+  { n:"1", name:"Fetch & Filter", d:"Whole corpus → date window", t:"0.5s" },
   { n:"2", name:"Hybrid Retrieval", d:"QIL + LanceDB FTS/vector RRF", t:"1.5s" },
   { n:"3", name:"Semantic Rerank", d:"SPECTER2 asymmetric retrieval", t:"2.0s" },
   { n:"4", name:"Precision Rerank", d:"CrossEncoder + highlights", t:"2.5s" },

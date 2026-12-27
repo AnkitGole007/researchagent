@@ -52,3 +52,8 @@ logs/
 # eval_harness (docs/eval-harness-design.md) — real judge output, real corpus data
 eval_harness/cache/
 eval_harness/results/
+
+# Local reference notes, not part of the repo
+/MEMORY.md
+/CLAUDE.md
+/CONTEXT.md

@@ -25,10 +25,14 @@ let summaryBase = "";
 export function setSummaryBase(url) { summaryBase = url || ""; }
 const guardHeaders = () => (humanPass ? { "X-Human-Pass": humanPass } : {});
 
-// FastAPI puts the reason for a 403 or 429 in `detail`.
+// FastAPI puts the reason for a 403 or 429 in `detail`; on a 422 it is a list of {msg}.
 async function errorText(resp) {
-  try { return (await resp.json()).detail || `Server error (HTTP ${resp.status})`; }
-  catch { return `Server error (HTTP ${resp.status})`; }
+  const fallback = `Server error (HTTP ${resp.status})`;
+  try {
+    const { detail } = await resp.json();
+    if (Array.isArray(detail)) return detail.map((d) => d?.msg).filter(Boolean).join("; ") || fallback;
+    return typeof detail === "string" && detail ? detail : fallback;
+  } catch { return fallback; }
 }
 
 export async function fetchConfig() {
@@ -56,6 +60,8 @@ export async function streamSearch(req, { onStage, onDone, onError }) {
       method: "POST",
       headers: { "Content-Type": "application/json", ...guardHeaders() },
       body: JSON.stringify(req),
+      // A proxy can hold a dead connection open. Cloud Run ends every request by 300 s.
+      signal: AbortSignal.timeout(300_000),
     });
   } catch (e) {
     onError?.(`Could not reach the server: ${e.message}`);
@@ -70,9 +76,17 @@ export async function streamSearch(req, { onStage, onDone, onError }) {
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let finished = false; // a "done" or "error" event arrived
 
   while (true) {
-    const { value, done } = await reader.read();
+    let chunk;
+    try {
+      chunk = await reader.read();
+    } catch (e) {
+      if (!finished) onError?.(`The connection was lost before the search finished (${e.message}). Please try again.`);
+      return;
+    }
+    const { value, done } = chunk;
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
 
@@ -93,13 +107,18 @@ export async function streamSearch(req, { onStage, onDone, onError }) {
 
       if (payload.type === "stage") onStage?.(payload);
       else if (payload.type === "done") {
+        finished = true;
         onDone?.({
           ...payload,
           papers: (payload.papers || []).map(normalizePaper),
         });
-      } else if (payload.type === "error") onError?.(payload.message);
+      } else if (payload.type === "error" && !finished) {
+        finished = true;
+        onError?.(payload.message);
+      }
     }
   }
+  if (!finished) onError?.("The search ended before it finished. Please try again.");
 }
 
 // One paper's plain-English summary, made on demand (launch plan L4).

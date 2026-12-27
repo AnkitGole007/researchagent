@@ -28,7 +28,7 @@ def _groq_429(retry_after):
 
 def _paper(i):
     return pc.Paper(
-        arxiv_id=f"2000.{i:05d}", title=f"Paper {i}", authors=[], email_domains=[],
+        arxiv_id=f"2000.{i:05d}", title=f"Paper {i}", authors=[],
         abstract="x" * 2000, submitted_date=datetime(2020, 1, 1), pdf_url="", arxiv_url="",
     )
 

@@ -11,7 +11,6 @@ import logging
 import os
 import sys
 import time
-import random
 import argparse
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -154,7 +153,7 @@ def fetch_papers_bulk(
     start_date_str = (datetime.now() - timedelta(days=90)).strftime("%Y-%m-%d")
 
     try:
-        from backend.pipeline_core import ARXIV_CODE_TO_NAME, CONFERENCE_KEYWORDS, JOURNAL_KEYWORDS
+        from backend.pipeline_core import ARXIV_CODE_TO_NAME
         subcats = list(ARXIV_CODE_TO_NAME.values())
     except ImportError:
         subcats = [

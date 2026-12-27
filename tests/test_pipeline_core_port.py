@@ -78,25 +78,6 @@ def test_resolve_moneyball_weights_quality_override():
     assert pc.resolve_moneyball_weights("any") == pc.DEFAULT_MONEYBALL_WEIGHTS
 
 
-def test_resolve_moneyball_weights_ignores_stale_file_format(tmp_path, monkeypatch):
-    """train_and_deploy.py (dormant, pre-Phase-4) still emits weight_hype/weight_sniper --
-    a leftover file in that shape must not crash compute_impact() on a missing weight_paper."""
-    import json as _json
-    stale = tmp_path / "moneyball_weights.json"
-    stale.write_text(_json.dumps({"weight_fame": 0.84, "weight_hype": 0.0, "weight_sniper": 0.0, "weight_utility": 0.16}))
-    monkeypatch.chdir(tmp_path)
-    assert pc.resolve_moneyball_weights("any") == pc.DEFAULT_MONEYBALL_WEIGHTS
-
-
-def test_resolve_moneyball_weights_accepts_current_format_file(tmp_path, monkeypatch):
-    import json as _json
-    fresh = tmp_path / "moneyball_weights.json"
-    trained = {"weight_fame": 0.25, "weight_paper": 0.50, "weight_utility": 0.25}
-    fresh.write_text(_json.dumps(trained))
-    monkeypatch.chdir(tmp_path)
-    assert pc.resolve_moneyball_weights("any") == trained
-
-
 def test_cache_resource_replaced_by_lru_cache():
     """Model/connection loaders must expose cache_clear() (functools.lru_cache), not @st.cache_resource.
 
@@ -178,3 +159,19 @@ def test_query_understanding_criteria_empty_by_default():
 
     qu = _to_query_understanding(StructuredQuery(source="rules"))
     assert qu.criteria == []
+
+
+def test_load_once_runs_the_loader_once_for_parallel_callers():
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    calls = []
+
+    @pc._load_once
+    def loader():
+        calls.append(1)
+        time.sleep(0.05)
+        return "model"
+
+    with ThreadPoolExecutor(4) as ex:
+        assert set(ex.map(lambda _: loader(), range(4))) == {"model"}
+    assert len(calls) == 1

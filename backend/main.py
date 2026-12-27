@@ -17,6 +17,8 @@ import json
 import logging
 import os
 import pathlib
+import threading
+import time
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, HTTPException, Request
@@ -27,8 +29,8 @@ from fastapi.staticfiles import StaticFiles
 from . import limits
 from . import pipeline_core as pc
 from . import summaries
-from .models import PassRequest, SearchRequest, Stage, SummaryOut, SummaryRequest
-from .runner import STAGE_NAMES, _make_llm_config, pipeline_events
+from .models import PassRequest, SearchRequest, SummaryOut, SummaryRequest
+from .runner import _make_llm_config, pipeline_events
 from .store import get_store
 
 app = FastAPI(title="Research Agent API", version="0.3.0")
@@ -45,6 +47,8 @@ app.add_middleware(
 _SENTINEL = object()
 LIGHT = os.getenv("SERVICE_ROLE") == "light"
 RESULT_CACHE_ENABLED = os.getenv("RESULT_CACHE_ENABLED", "true").lower() not in ("0", "false", "no")
+# Sits under Cloud Run's 300 s request timeout, so the page gets an error event instead of a dead stream.
+SEARCH_DEADLINE_S = float(os.getenv("SEARCH_DEADLINE_S", "270"))
 
 
 def _sse(payload) -> str:
@@ -58,8 +62,11 @@ def _warm_corpus() -> None:
     """Sync build_meta.json (freshness tracking) and warm the model caches in the background."""
     if LIGHT:
         return  # the small service never loads the corpus
-    import threading
-    threading.Thread(target=pc.download_corpus_artifacts, daemon=True).start()
+
+    def _run() -> None:
+        pc.download_corpus_artifacts()
+        pc.warm_models()
+    threading.Thread(target=_run, daemon=True).start()
 
 
 @app.get("/api/health")
@@ -90,11 +97,6 @@ def health():
         "embedded_count": meta.get("embedded_count"),
         "days_stale": round(days_stale, 1) if days_stale is not None else None,
     }
-
-
-@app.get("/api/stages", response_model=list[Stage])
-def stages():
-    return [Stage(n=str(i + 1), name=name) for i, name in enumerate(STAGE_NAMES)]
 
 
 def _client_ip(request: Request) -> str:
@@ -149,6 +151,7 @@ def _cached_result(key):
 async def search(req: SearchRequest, request: Request):
     if LIGHT:
         raise HTTPException(404, "Search runs on the main service.")
+    started = time.monotonic()
     ip = _client_ip(request)
     _require_pass(request, ip)
     key = limits.result_key(req) if RESULT_CACHE_ENABLED else None
@@ -169,14 +172,25 @@ async def search(req: SearchRequest, request: Request):
             while True:
                 # Advance the synchronous pipeline one event at a time in a worker
                 # thread so heavy model inference never blocks the event loop.
-                ev = await asyncio.to_thread(next, gen, _SENTINEL)
+                task = asyncio.create_task(asyncio.to_thread(next, gen, _SENTINEL))
+                # Read a late exception so an abandoned step does not log "never retrieved".
+                task.add_done_callback(lambda t: t.cancelled() or t.exception())
+                remaining = max(0.0, started + SEARCH_DEADLINE_S - time.monotonic())
+                # wait, not wait_for: a TimeoutError from inside the pipeline is not the deadline.
+                finished, _ = await asyncio.wait({task}, timeout=remaining)
+                if not finished:
+                    # The worker thread cannot be killed; it runs on until its step returns.
+                    yield _sse({"type": "error", "message": "This search took too long and was stopped. Please try again."})
+                    return
+                ev = task.result()
                 if ev is _SENTINEL:
                     break
                 if ev.get("type") == "done":
                     await asyncio.to_thread(_store_result, key, ev)
                 yield _sse(ev)
-        except Exception as exc:
-            yield _sse({"type": "error", "message": str(exc)})
+        except Exception:  # noqa: BLE001 - details go to the log, never to the page
+            logging.exception("[search] pipeline failed")
+            yield _sse({"type": "error", "message": "Something went wrong during this search. Please try again."})
 
     return StreamingResponse(
         event_stream(), media_type="text/event-stream",

@@ -102,6 +102,28 @@ def _extract_year(submitted_date: str) -> int:
         return 0
 
 
+def _r2_env(key: str) -> str:
+    return os.getenv(key, "").strip().strip("'\"")
+
+
+def r2_configured() -> bool:
+    return all(_r2_env(k) for k in ("R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET"))
+
+
+def r2_client():
+    """boto3 client for the R2 bucket (build_meta.json; LanceDB has its own connection)."""
+    import boto3
+    from botocore.config import Config
+    return boto3.client(
+        "s3",
+        endpoint_url=_r2_env("R2_ENDPOINT"),
+        aws_access_key_id=_r2_env("R2_ACCESS_KEY_ID"),
+        aws_secret_access_key=_r2_env("R2_SECRET_ACCESS_KEY"),
+        region_name="auto",
+        config=Config(signature_version="s3v4"),
+    )
+
+
 def connect_lancedb(local_path: Optional[str] = None):
     """
     Connect to LanceDB. Uses local_path for testing; otherwise R2 via env vars.

@@ -1,32 +1,34 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 
 # Core app dependencies
-requests>=2.31.0
-feedparser>=6.0.10
-openai>=1.55.0
-sentence-transformers>=3.0.0
-pandas>=2.0.0
-google-genai>=0.3.0
-groq>=0.9.0
-anthropic>=0.40.0
-tenacity>=8.2.3
-boto3>=1.26.0
-scikit-learn>=1.3.0
-adapters>=0.2.0
-yake>=0.4.8
+requests==2.34.2
+feedparser==6.0.12
+openai==2.28.0
+sentence-transformers==5.3.0
+pandas==2.3.3
+numpy==2.4.3
+google-genai==1.67.0
+groq==1.1.1
+anthropic==0.125.0
+tenacity==9.1.4
+boto3==1.42.83
+adapters==1.2.0
+transformers==4.51.3
+yake==0.7.3
 torch==2.7.0+cpu
 
 # VectorDB — LanceDB on R2 (replaces faiss-cpu + bm25s)
-lancedb>=0.6.0
-pyarrow>=12.0.0
-pylance>=0.30.0
+lancedb==0.37.1
+pyarrow==23.0.1
+pylance==10.0.0
 
 # FastAPI backend (F-03) — serves backend/pipeline_core.py's pipeline over SSE
-fastapi>=0.110.0
-uvicorn[standard]>=0.29.0
+fastapi==0.168.0
+pydantic==2.12.5
+uvicorn[standard]==0.56.0
 
 # Shared counters, budgets and caches across Cloud Run instances (launch plan L12)
-google-cloud-firestore>=2.16.0
+google-cloud-firestore==2.34.3
 
 # eval_harness (docs/eval-harness-design.md) — queries.yaml loader
-pyyaml>=6.0
+pyyaml==6.0.3

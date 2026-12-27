@@ -99,7 +99,7 @@ def test_lookup_cohort_returns_none_when_no_stats_at_all(monkeypatch):
 
 def _paper(max_author_citations=0, citation_count=0, author_count=3, fields_of_study=None):
     return pc.Paper(
-        arxiv_id="x", title="T", authors=["A"], email_domains=[], abstract="a",
+        arxiv_id="x", title="T", authors=["A"], abstract="a",
         submitted_date=None, pdf_url="u", arxiv_url="u",
         max_author_citations=max_author_citations, citation_count=citation_count,
         author_count=author_count, fields_of_study=fields_of_study or ["Computer Science"],

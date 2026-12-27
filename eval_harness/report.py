@@ -6,7 +6,7 @@ No metric computation here (that's metrics.py) -- purely presentation and I/O.
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 _RESULTS_DIR = Path(__file__).resolve().parent / "results"
 
@@ -59,16 +59,3 @@ def persist_sweep_results(sweep_results: List[Dict[str, Any]], label: str = "swe
         json.dump({"timestamp": timestamp, "results": sweep_results}, fh, indent=2)
     return path
 
-
-def load_past_results() -> List[Dict[str, Any]]:
-    """All persisted sweep runs, oldest first -- for comparing a new run against history."""
-    if not _RESULTS_DIR.exists():
-        return []
-    runs = []
-    for path in sorted(_RESULTS_DIR.glob("*.json")):
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                runs.append(json.load(fh))
-        except (OSError, json.JSONDecodeError):
-            continue
-    return runs

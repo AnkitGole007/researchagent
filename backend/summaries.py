@@ -35,7 +35,7 @@ def remember_papers(papers) -> None:
 def find_paper(arxiv_id: str) -> Optional["pc.Paper"]:
     doc = get_store().get("papers", arxiv_id)
     if doc:
-        return pc.Paper(arxiv_id=arxiv_id, title=doc["title"], authors=[], email_domains=[],
+        return pc.Paper(arxiv_id=arxiv_id, title=doc["title"], authors=[],
                         abstract=doc["abstract"], submitted_date=None, pdf_url="", arxiv_url="")
     if os.getenv("SERVICE_ROLE") == "light":
         return None  # no corpus on the small service

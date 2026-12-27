@@ -52,6 +52,9 @@ const QIL_SOURCE_LABELS = { llm_groq: "Groq", llm_openrouter: "OpenRouter", rule
 // Phase 1 split-pane layout (docs/asta-ui-comparison-design.md §10): results
 // are paginated in flat rank order, independent of primary/secondary grouping.
 const PAGE_SIZE = 10;
+// Same limits as SearchRequest in backend/models.py.
+const QUERY_MAX = 2000;
+const EXCLUDE_MAX = 300;
 
 // F12: arXiv scout is due every 2 days once cron is on -- 3 days gives a day
 // of buffer before flagging staleness to the user.
@@ -90,6 +93,12 @@ const SunIcon = () => <svg width="17" height="17" viewBox="0 0 20 20" fill="none
 const MoonIcon = () => <svg width="17" height="17" viewBox="0 0 20 20" fill="none"><path d="M17 12.5A7.5 7.5 0 1 1 7.5 3a6 6 0 0 0 9.5 9.5Z" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round"/></svg>;
 const MenuIcon = () => <svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M3 6H17M3 10H17M3 14H17" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/></svg>;
 const Ext = () => <svg width="10" height="10" viewBox="0 0 12 12" fill="none" style={{marginLeft:3,opacity:0.4}}><path d="M4.5 1.5H2C1.72 1.5 1.5 1.72 1.5 2V10C1.5 10.28 1.72 10.5 2 10.5H10C10.28 10.5 10.5 10.28 10.5 10V7.5M7 1.5H10.5V5M10.5 1.5L5.5 6.5" stroke="currentColor" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round"/></svg>;
+
+// Shown only when a field is full, so a cut paste is never silent.
+function LimitNote({ value, max, pad }) {
+  if (value.length < max) return null;
+  return <div role="status" style={{ fontSize:11, color:"var(--dim)", padding:pad, lineHeight:1.4 }}>Limit reached: {max} characters. Longer text is cut.</div>;
+}
 
 function Card({ p, i, byok, onSummary }) {
   const [open, setOpen] = useState(false);
@@ -319,10 +328,11 @@ function Rail({
 
       {mode === "results" && (
         <>
-          <textarea value={q} onChange={e=>setQ(e.target.value)} rows={3}
+          <textarea value={q} onChange={e=>setQ(e.target.value)} rows={3} maxLength={QUERY_MAX}
             onKeyDown={e => { if(e.key==="Enter" && !e.shiftKey){e.preventDefault(); onSearch();} }}
             style={{ width:"100%", padding:"10px 12px", borderRadius:8, border:"1px solid var(--line)", fontSize:13, fontFamily:"var(--sans)", background:"var(--cream)", color:"var(--fg)", resize:"none", lineHeight:1.5, marginBottom:8 }}
           />
+          <LimitNote value={q} max={QUERY_MAX} pad="0 0 8px" />
           <div style={{ display:"flex", gap:6, flexWrap:"wrap", marginBottom:8 }}>
             <select value={range} onChange={e=>setRange(e.target.value)} style={{ padding:"6px 8px", borderRadius:7, border:"1px solid var(--line)", fontSize:11, fontFamily:"var(--sans)", background:"var(--cream)", color:"var(--fg)", cursor:"pointer" }}>
               <option>Last 3 Days</option><option>Last Week</option><option>Last Month</option><option>Last 3 Months</option><option>Last 2 Years</option>
@@ -359,9 +369,12 @@ function Rail({
             Exclude topics <Chev open={showExclude} s={10}/>
           </button>
           {showExclude && (
-            <input value={exclude} onChange={e=>setExclude(e.target.value)} placeholder="e.g. math reasoning, scaling laws..."
-              style={{ width:"100%", padding:"7px 9px", borderRadius:7, border:"1px solid var(--line)", fontSize:11, fontFamily:"var(--sans)", background:"var(--cream)", color:"var(--fg)", marginBottom:8 }}
-            />
+            <>
+              <input value={exclude} onChange={e=>setExclude(e.target.value)} placeholder="e.g. math reasoning, scaling laws..." maxLength={EXCLUDE_MAX}
+                style={{ width:"100%", padding:"7px 9px", borderRadius:7, border:"1px solid var(--line)", fontSize:11, fontFamily:"var(--sans)", background:"var(--cream)", color:"var(--fg)", marginBottom:8 }}
+              />
+              <LimitNote value={exclude} max={EXCLUDE_MAX} pad="0 0 8px" />
+            </>
           )}
           {error && <div style={{ padding:"8px 10px", borderRadius:8, background:"var(--error-bg)", border:"1px solid var(--error-border)", color:"var(--error-fg)", fontSize:11, lineHeight:1.4, marginBottom:8 }}>{error}</div>}
           <button onClick={onSearch} disabled={!canSearch} style={{
@@ -448,7 +461,6 @@ export default function App() {
   const [q, setQ] = useState("");
   const [menu, setMenu] = useState(false);
   const [about, setAbout] = useState(false);
-  const [pipeline, setPipeline] = useState(false); // unused now the panel below is commented out (T-65) — left in place in case it's revisited
   const [showExclude, setShowExclude] = useState(false);
   const [step, setStep] = useState(0);
   const [stageDetails, setStageDetails] = useState({}); // stage index -> latest live detail string from the backend
@@ -468,6 +480,7 @@ export default function App() {
     (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")
   );
   const [health, setHealth] = useState(null);
+  const corpusSize = health?.corpus_size ? health.corpus_size.toLocaleString("en-US") : "Hundreds of thousands of";
   const ref = useRef(null);
 
   useEffect(() => { localStorage.setItem("theme", theme); }, [theme]);
@@ -757,7 +770,7 @@ export default function App() {
       {/* ── ABOUT DRAWER ── */}
       <Drawer open={about} onClose={() => setAbout(false)} title="About" width={340}>
         <p style={{ fontSize:14, lineHeight:1.7, color:"var(--fg)", marginBottom:20 }}>
-          Research Agent searches a pre-built corpus of <strong>{health?.corpus_size ? health.corpus_size.toLocaleString("en-US") : "385,000+"} papers</strong> using a hybrid LanceDB retrieval pipeline, then ranks them by early attention and explains each one in plain English.
+          Research Agent searches a pre-built corpus (<strong>{corpusSize} papers</strong>) using a hybrid LanceDB retrieval pipeline, then ranks them by early attention and explains each one in plain English.
         </p>
 
         <div style={{ background:"var(--teal-soft)", borderRadius:12, padding:16, marginBottom:22 }}>
@@ -804,7 +817,7 @@ export default function App() {
               Find the research that matters
             </h1>
             <p style={{ fontSize:15, color:"rgba(255,255,255,0.75)", maxWidth:480, margin:"0 auto", lineHeight:1.5 }}>
-              385,000+ AI papers, ranked by early attention.
+              {corpusSize} AI papers, ranked by early attention.
             </p>
           </div>
 
@@ -817,7 +830,7 @@ export default function App() {
               <textarea
                 ref={ref} value={q} onChange={e => setQ(e.target.value)}
                 placeholder="Describe what you're looking for..."
-                rows={3}
+                rows={3} maxLength={QUERY_MAX}
                 onKeyDown={e => { if(e.key==="Enter" && !e.shiftKey){e.preventDefault();search();} }}
                 style={{
                   width:"100%", border:"none", background:"transparent",
@@ -825,6 +838,7 @@ export default function App() {
                   fontFamily:"var(--sans)", resize:"none", lineHeight:1.5,
                 }}
               />
+              <LimitNote value={q} max={QUERY_MAX} pad="0 18px 8px" />
               {/* Inline settings row */}
               <div style={{ padding:"8px 14px", display:"flex", gap:8, flexWrap:"wrap", alignItems:"center", borderTop:"1px solid var(--line)" }}>
                 <select value={range} onChange={e=>setRange(e.target.value)} style={{
@@ -890,10 +904,11 @@ export default function App() {
               )}
               {showExclude && (
                 <div style={{ padding:"0 14px 12px", animation:"up 0.2s ease" }}>
-                  <input value={exclude} onChange={e=>setExclude(e.target.value)}
+                  <input value={exclude} onChange={e=>setExclude(e.target.value)} maxLength={EXCLUDE_MAX}
                     placeholder="e.g. math reasoning, scaling laws, generic LLM papers..."
                     style={{ width:"100%", padding:"8px 10px", borderRadius:8, border:"1px solid var(--line)", fontSize:12, fontFamily:"var(--sans)", background:"var(--cream)", color:"var(--fg)" }}
                   />
+                  <LimitNote value={exclude} max={EXCLUDE_MAX} pad="6px 0 0" />
                 </div>
               )}
             </div>
@@ -970,7 +985,7 @@ export default function App() {
                   stages 1-3 was judged not worth building (they're inferred by
                   substring-matching internal log messages in runner.py, not real
                   boundaries — see the design doc). Left commented, not deleted, in case
-                  real timing instrumentation is added later.
+                  real timing instrumentation is added later (it needs a `pipeline` open/closed state).
 
                   <div style={{ marginTop:16 }}>
                     <button onClick={() => setPipeline(!pipeline)} style={{

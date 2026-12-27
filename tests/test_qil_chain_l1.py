@@ -39,6 +39,8 @@ def llm(monkeypatch):
     def _create(**kw):
         state.calls.append(kw)
         outcome = state.script[kw["model"]].pop(0)
+        if callable(outcome):
+            outcome = outcome()
         if isinstance(outcome, Exception):
             raise outcome
         msg = SimpleNamespace(content=outcome)
@@ -117,13 +119,13 @@ def test_bad_json_goes_to_next_tier_and_deepseek_sends_privacy_flag(llm):
 
 def test_timeouts_everywhere_fall_to_rules(llm):
     llm.script = {
-        QWEN: [groq.APITimeoutError(request=_REQ)] * 2,
-        OSS: [groq.APITimeoutError(request=_REQ)] * 2,
+        QWEN: [groq.APITimeoutError(request=_REQ)],
+        OSS: [groq.APITimeoutError(request=_REQ)],
         DS: [openai.APITimeoutError(request=_REQ)] * 2,
     }
     sq = _run()
     assert sq.source == "rules"
-    assert _models(llm) == [QWEN, QWEN, OSS, OSS, DS, DS]
+    assert _models(llm) == [QWEN, OSS, DS, DS]  # a stalled Groq model is not retried (L5)
 
 
 def test_no_openrouter_key_means_no_deepseek_call(llm):
@@ -132,3 +134,72 @@ def test_no_openrouter_key_means_no_deepseek_call(llm):
     assert sq.source == "rules"
     assert _models(llm) == [QWEN, OSS]
 
+
+@pytest.fixture
+def clock(llm, monkeypatch):
+    """Fake monotonic clock. Only qi's `time` name is replaced, so pytest keeps
+    the real module. `clock.stall` is a call that uses up its client timeout."""
+    c = SimpleNamespace(now=1000.0)
+
+    def _sleep(seconds):
+        llm.sleeps.append(seconds)
+        c.now += seconds
+
+    def _stall():
+        c.now += llm.clients[-1]["timeout"]
+        return groq.APITimeoutError(request=_REQ)
+
+    def _create_stall():
+        raise _stall()
+
+    c.stall = _create_stall
+    monkeypatch.setattr(qi, "time", SimpleNamespace(
+        monotonic=lambda: c.now, perf_counter=lambda: c.now, sleep=_sleep))
+    return c
+
+
+def test_groq_stall_still_reaches_deepseek(llm, clock):
+    llm.script = {QWEN: [clock.stall], OSS: [clock.stall], DS: [GOOD]}
+    assert _run().source == "llm_openrouter"
+    # 60 s in total: the last client gets what the first two left.
+    assert [c["timeout"] for c in llm.clients] == [20.0, 20.0, 20.0]
+
+
+def test_spent_deadline_skips_later_tiers_without_spending_budget(llm, clock, monkeypatch):
+    monkeypatch.setattr(qi, "QIL_DEADLINE_S", 42.0)  # two 20 s stalls leave 2 s
+    llm.script = {QWEN: [clock.stall], OSS: [clock.stall]}
+    asked = []
+    sq = qi.analyse_query("retrieval augmented generation", groq_api_key="g",
+                          openrouter_api_key="o",
+                          paid_call_allowed=lambda: asked.append(1) or True)
+    assert sq.source == "rules"
+    assert _models(llm) == [QWEN, OSS]
+    assert asked == []
+
+
+def test_client_timeout_shrinks_to_time_left(llm, clock, monkeypatch):
+    monkeypatch.setattr(qi, "QIL_DEADLINE_S", 25.0)
+    llm.script = {QWEN: [clock.stall], OSS: [GOOD]}
+    assert _run().source == "llm_groq"
+    assert [c["timeout"] for c in llm.clients] == [20.0, 5.0]
+
+
+def test_retry_after_wait_that_does_not_fit_is_not_slept(llm, clock, monkeypatch):
+    monkeypatch.setattr(qi, "QIL_DEADLINE_S", 10.0)
+    llm.script = {QWEN: [_groq_429(8)], OSS: [GOOD]}
+    assert _run().source == "llm_groq"
+    assert _models(llm) == [QWEN, OSS]
+    assert llm.sleeps == []
+
+
+def test_groq_json_call_without_deadline_keeps_its_timeout(llm):
+    llm.script = {QWEN: [GOOD]}
+    raw, err = qi.groq_json_call("p", "g", QWEN, max_tokens=10)
+    assert err is None and raw["intent"] == "general"
+    assert llm.clients[0]["timeout"] == 20.0
+
+
+def test_groq_json_call_without_deadline_still_retries_a_timeout(llm):
+    llm.script = {QWEN: [groq.APITimeoutError(request=_REQ), GOOD]}  # the ranking path
+    raw, err = qi.groq_json_call("p", "g", QWEN, max_tokens=10)
+    assert err is None and _models(llm) == [QWEN, QWEN]

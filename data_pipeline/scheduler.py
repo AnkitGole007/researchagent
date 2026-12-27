@@ -22,6 +22,8 @@ _root = str(Path(__file__).resolve().parent.parent)
 if _root not in sys.path:
     sys.path.insert(0, _root)
 
+from data_pipeline.schema import r2_client  # noqa: E402
+
 # Load environment variables early (e.g. for R2 sync credentials)
 load_dotenv()
 
@@ -45,19 +47,6 @@ _META_LOCAL_PATH = "data_pipeline/build_meta.json"
 _META_R2_KEY = "corpus/build_meta.json"
 
 
-def _r2_client():
-    import boto3
-    from botocore.config import Config
-    return boto3.client(
-        "s3",
-        endpoint_url=os.getenv("R2_ENDPOINT"),
-        aws_access_key_id=os.getenv("R2_ACCESS_KEY_ID"),
-        aws_secret_access_key=os.getenv("R2_SECRET_ACCESS_KEY"),
-        region_name="auto",
-        config=Config(signature_version="s3v4"),
-    )
-
-
 def pull_build_meta_from_r2():
     """
     F14: download the R2 copy of build_meta.json to the local working path before
@@ -71,7 +60,7 @@ def pull_build_meta_from_r2():
         logger.info("R2_BUCKET not set. Skipping build_meta.json pull -- using local copy as-is.")
         return
     try:
-        s3 = _r2_client()
+        s3 = r2_client()
         obj = s3.get_object(Bucket=bucket, Key=_META_R2_KEY)
         os.makedirs(os.path.dirname(_META_LOCAL_PATH), exist_ok=True)
         with open(_META_LOCAL_PATH, "wb") as fh:
@@ -95,7 +84,7 @@ def push_build_meta_to_r2():
 
     logger.info("--- Pushing build_meta.json to R2 ---")
     try:
-        s3 = _r2_client()
+        s3 = r2_client()
         with open(_META_LOCAL_PATH, "rb") as fh:
             s3.put_object(Bucket=bucket, Key=_META_R2_KEY, Body=fh.read(), ContentType="application/json")
         logger.info("build_meta.json pushed to R2.")

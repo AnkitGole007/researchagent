@@ -33,7 +33,6 @@ def make_papers(n: int, semantic_relevance: float = 0.35, cross_encoder_score=No
             arxiv_id=str(i),
             title=f"Paper {i}",
             authors=["Author"],
-            email_domains=[],
             abstract="Abstract text for testing classification.",
             submitted_date=datetime(2025, 1, 1),
             pdf_url="",
@@ -210,7 +209,6 @@ class TestCrossEncoderTruncation:
                 arxiv_id=str(i),
                 title=f"Paper {i}",
                 authors=[],
-                email_domains=[],
                 abstract=long_abstract,
                 submitted_date=datetime(2025, 1, 1),
                 pdf_url="",
@@ -229,7 +227,6 @@ class TestCrossEncoderTruncation:
                 arxiv_id="1",
                 title="Test paper",
                 authors=[],
-                email_domains=[],
                 abstract=None,  # type: ignore[arg-type]
                 submitted_date=datetime(2025, 1, 1),
                 pdf_url="",

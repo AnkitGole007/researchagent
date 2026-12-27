@@ -1,122 +1,79 @@
-# 🔎 Research Agent v6.0
+# Research Agent
 
-A lightweight, intelligent research assistant that fetches, ranks, and explains recent AI papers from arXiv.
+Describe what you are researching in plain English, and Research Agent returns up to 20 recent computer science papers, ranked, with a short reason for each one. Open a paper and it writes a plain summary of the abstract. You do not need an API key.
 
-It runs fully in Streamlit and acts as a **"Universal Brain"** for research—you can plug in OpenAI, Google Gemini, or Groq to handle the reasoning, or run it entirely offline with a **Free Local Model**.
+This README describes version 2. As of 27 December 2026, version 2 runs locally and in Docker, and it is not in production yet.
 
-It produces ranked tables, citation impact scores, and **"Plain English" summaries** for the top papers.
+## How a search works
 
-🌐 **Try the Live App:** https://research-aiagent.streamlit.app/
+1. A language model reads your brief and pulls out search terms, dates, authors, venues and exclusions. If no model is available, plain rules do this step.
+2. LanceDB runs a full-text search and a vector search (SPECTER2) over the paper table, and the two result lists are merged down to 200 candidates.
+3. A cross-encoder, `Alibaba-NLP/gte-reranker-modernbert-base`, scores those 200 against your brief. This is the slow part. In a container limited to 4 CPU threads it took 78 of the 89 seconds a full search needed.
+4. A language model on Groq's free tier scores the top papers, and the Moneyball formula blends that score with citation signals. If the free tier has run out for the day, rules do the ranking instead.
 
----
+The version 2 table holds 818,803 papers from arXiv and OpenAlex covering 24 months.
 
-## ⚾ The "Moneyball" Ranking Engine
+The impact score measures early attention only. Two years is too short to say anything about long-run citations, and version 2 has no author citation data yet, so that part of the formula is switched off there.
 
-We have completely overhauled how papers are ranked. We stopped asking LLMs to guess "Will this paper be famous?" (which turned out to be unreliable) and built a **Moneyball Algorithm**.
+## Run it locally
 
-- **Hard Data (84% Weight):** The agent now queries Semantic Scholar to analyze the **"Author Velocity"** (recent citation momentum) of the paper's authors.
-- **Soft Data (16% Weight):** The LLM analyzes the abstract for **"Market Fit"** (Is this a trending topic?) and **"Novelty."**
-
-**The Result:** A **6x increase in precision@10**, meaning the papers at the top of your list are statistically much more likely to be influential.
-
-### Note on New Papers
-
-Papers less than 5 days old often lack citation data in Semantic Scholar. These are marked as **"Too new for impact score"** and ranked purely by their relevance to your query.
-
----
-
-## ⚡ Groq Integration (Llama 3.3)
-
-You can now use **Groq** as your intelligence provider. This allows you to run high-performance open-source models (like **Llama 3.3 70B**) with blazing fast inference speeds and **free API access**.
-
-> **Note:** In Groq mode, the agent uses local embeddings for search (all-MiniLM-L6-v2) and sends only the filtered candidates to Groq for analysis.
-
----
-
-## 🎯 Features
-
-- **Semantic Search:** Finds papers conceptually related to your query, not just keyword matches.
-- **Plain English Summaries:** Translates academic jargon into clear bullet points.
-- **"Moneyball" Impact Scores:** Predicts 1-year citation impact using real author data.
-- **Multi-Provider Support:** OpenAI, Gemini, Groq, or Local (No API Key).
-- **Export to ZIP:** Download all data (JSONs, Markdown report) for offline use.
-
----
-
-## 🗂️ Categories Supported
-
-We capture all major Computer Science subcategories. You can select specific ones to narrow your search:
-
-- Artificial Intelligence (cs.AI)
-- Machine Learning (cs.LG)
-- Human-Computer Interaction (cs.HC)
-- Computation and Language (cs.CL)
-- Computer Vision (cs.CV)
-- Robotics (cs.RO)
-- Information Retrieval (cs.IR)
-- Neural and Evolutionary Computing (cs.NE)
-- Software Engineering (cs.SE)
-- Cryptography and Security (cs.CR)
-- Data Structures and Algorithms (cs.DS)
-- Databases (cs.DB)
-- Social and Information Networks (cs.SI)
-- Multimedia (cs.MM)
-- Information Theory (cs.IT)
-- Performance (cs.PF)
-- Multiagent Systems (cs.MA)
-
----
-
-## 📦 Installation (Local)
-
-### 1. Clone the repository:
+You need Python 3.11, Node 20 and access to a paper table, either on Cloudflare R2 or as a local copy.
 
 ```bash
-git clone https://github.com/nurtekinsavasai/arxiv-ai-agent-v2.git
-cd arxiv-ai-agent-v2
-```
-
-### 2. Create a virtual environment:
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-# Windows: .venv\Scripts\activate
-```
-
-### 3. Install dependencies:
-
-```bash
+python -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-# Ensure you install groq if it wasn't automatically picked up
-pip install groq
+npm ci --prefix frontend
 ```
 
-### 4. Run the app:
+Put your settings in a `.env` file at the repo root:
+
+| Variable | What it does |
+|---|---|
+| `GROQ_API_KEY` | Free query reading and ranking. Without it, rules do the ranking. |
+| `OPENROUTER_API_KEY` | Paid fallback for query reading, and paper summaries. |
+| `R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET` | The paper table on R2. |
+| `CORPUS_DATA_DIR` | Path to a local copy of the table. R2 is not used when this is set. |
+| `PAPERS_TABLE` | Set to `papers_v2` for the version 2 table. The default is the old one. |
+
+Then start the two processes in separate terminals:
 
 ```bash
-streamlit run app.py
+uvicorn backend.main:app --reload --port 8000
+npm run dev --prefix frontend
 ```
 
-Your browser will open automatically at `http://localhost:8501`.
+The page is at `http://localhost:5173`.
 
----
+## Tests
 
-## 🛠️ For Developers
+```bash
+pip install pytest pytest-mock
+pytest -m "not integration"
+```
 
-- **`app.py`:** The entire application logic resides here. It is a single-file Streamlit app designed for portability.
+## Docker
 
-- **Modifying Prompt Logic:** Look for the **Moneyball scoring functions** and `scibert_classify_papers` in `app.py` to change how the AI judges papers.
+```bash
+docker build -t research-agent .
+docker run --env-file .env -p 8080:8080 research-agent
+```
 
-- **Adding Providers:** The code uses a `LLMConfig` dataclass. To add a new provider (e.g., Anthropic), add the client initialization in `call_llm`. Retrieval embeddings always run on local SPECTER2/MiniLM regardless of provider — only classification and citation scoring are provider-specific.
+The image bakes in the three local models, so it is large (5.8 GB when I last measured it) and the first build is slow.
 
----
+## Where things live
 
-## 📊 Comparison Table
+| Path | Contents |
+|---|---|
+| `backend/main.py` | The FastAPI routes. |
+| `backend/pipeline_core.py` | Retrieval, reranking and scoring. |
+| `backend/limits.py`, `backend/store.py` | Rate limits, spend limits and the result cache. |
+| `query_intelligence.py` | Reads the brief. |
+| `frontend/` | The React page. |
+| `data_pipeline/v2/` | Builds the version 2 table. |
+| `data_pipeline/` | The older pipeline that still feeds production. |
+| `eval_harness/` | Relevance checks. |
 
-| Option | Requirements | Best For |
-|--------|-------------|----------|
-| **OpenAI** | API Key | Highest quality summaries and narrative analysis. (GPT-5.2, etc.) |
-| **Gemini** | API Key (Google AI Studio) | Speed and large context windows. (Gemini 3 Pro, etc.) |
-| **Groq** | API Key (Free) | Blazing fast open-source models (Llama 3.3). |
-| **Free Local** | None | Offline usage, zero cost. Uses heuristics instead of LLM analysis. |
+## License
+
+MIT. See `LICENSE`.

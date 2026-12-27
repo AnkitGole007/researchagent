@@ -1,8 +1,8 @@
 """
 Pipeline orchestrator: runs backend/pipeline_core.py and yields SSE events.
 
-`pipeline_events(req)` is a SYNCHRONOUS generator yielding plain dicts matching
-the StageEvent/DoneEvent/ErrorEvent schemas. backend/main.py drives it one step
+`pipeline_events(req)` is a SYNCHRONOUS generator yielding plain dicts with
+type "stage", "done" or "error". backend/main.py drives it one step
 at a time inside a worker thread, so each heavy stage runs off the event loop
 while progress streams to the browser — same pattern as the reference repo's
 runner.py, but the actual pipeline calls and stage shape are re-derived from

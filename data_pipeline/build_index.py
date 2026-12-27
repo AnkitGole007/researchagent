@@ -35,9 +35,6 @@ except ImportError:
 import numpy as np
 
 from data_pipeline.schema import (
-    LANCEDB_SCHEMA,
-    TABLE_NAME,
-    VECTOR_DIM,
     connect_lancedb,
     get_or_create_papers_table,
     query_table,
@@ -135,16 +132,6 @@ def embed_papers_with_model(papers: list, model, tokenizer, is_specter2: bool) -
         vecs = model.encode(texts, batch_size=64, show_progress_bar=True,
                             convert_to_numpy=True, normalize_embeddings=True)
         return vecs.astype("float32")
-
-
-def embed_papers(papers: list, model_name: str = "allenai/specter2_base") -> np.ndarray:
-    """Backward-compatible one-shot wrapper: load model once, encode all papers, discard model."""
-    model, tokenizer, is_specter2 = load_embedding_model(model_name)
-    try:
-        return embed_papers_with_model(papers, model, tokenizer, is_specter2)
-    finally:
-        del model
-        gc.collect()
 
 
 def write_vectors_to_lancedb(table, papers: list, embeddings: np.ndarray) -> int:

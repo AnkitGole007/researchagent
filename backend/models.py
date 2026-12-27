@@ -23,8 +23,8 @@ DateRange = Literal["Last 3 Days", "Last Week", "Last Month", "Last 3 Months", "
 class SearchRequest(BaseModel):
     """A single search submitted from the home screen."""
 
-    query: str = Field(..., description="The user's research brief / what they're looking for")
-    exclude: str = Field("", description="Topics to exclude (the 'NOT looking for' box)")
+    query: str = Field(..., max_length=2000, description="The user's research brief / what they're looking for")
+    exclude: str = Field("", max_length=300, description="Topics to exclude (the 'NOT looking for' box)")
     date_range: DateRange = Field("Last Month", description="Recency window")
     provider: Provider = Field("basic", description="Reasoning provider. \"basic\" = no user key: free Groq ranking, else rules + CrossEncoder")
     max_results: int = Field(20, ge=1, le=20, description="How many top-ranked papers to recommend (out of however many classify as relevant)")
@@ -91,25 +91,6 @@ class QueryUnderstanding(BaseModel):
     criteria: List[CriterionOut] = Field(default_factory=list)
 
 
-class Stage(BaseModel):
-    """A pipeline stage, used both for the loader and the 'how it works' panel."""
-
-    n: str
-    name: str
-    detail: str = ""
-    seconds: Optional[float] = None
-
-
-# ---- Server-Sent Event payloads (serialized to JSON in the `data:` line) ----
-
-class StageEvent(BaseModel):
-    type: Literal["stage"] = "stage"
-    index: int  # 0-based stage index
-    status: Literal["start", "done"]
-    name: str
-    detail: str = ""
-
-
 class SummaryRequest(BaseModel):
     """POST /api/summary. Only the id names the paper: the server reads title
     and abstract from the corpus, so the endpoint cannot summarize arbitrary
@@ -130,21 +111,3 @@ class SummaryOut(BaseModel):
     summary: Optional[str] = None  # None when every source failed
     model: Optional[str] = None
     cached: bool = False
-
-
-class DoneEvent(BaseModel):
-    type: Literal["done"] = "done"
-    papers: List[PaperOut]
-    primary_count: int
-    secondary_count: int
-    total_seconds: float
-    provider: Provider
-    tier: Tier = "basic"
-    from_cache: bool = False  # served from the 24-hour result cache (launch plan L12)
-    ranked_by: str = Field("rules", description="Model id that ranked the papers, or \"rules\" for the no-LLM heuristic")
-    query_understanding: Optional[QueryUnderstanding] = None
-
-
-class ErrorEvent(BaseModel):
-    type: Literal["error"] = "error"
-    message: str

@@ -9,7 +9,7 @@ over up to ~20 items is a handful of lines, not worth a new dependency
 (ponytail: stdlib/already-installed before reaching for a new package).
 """
 import math
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, Optional, Sequence
 
 # Shared "judged relevant" bar -- both run_phase1_retrieval.py (reporting) and
 # run_phase2_scoring.py (deciding which papers to score/order) need the same

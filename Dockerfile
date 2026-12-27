@@ -1,8 +1,8 @@
 # ---- Stage 1: build the React frontend ----
 FROM node:20-slim AS frontend-builder
 WORKDIR /frontend
-COPY frontend/package.json frontend/package-lock.json* ./
-RUN npm install
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
@@ -18,6 +18,11 @@ ENV PORT=8080
 
 COPY requirements.txt .
 RUN pip install --upgrade pip && pip install -r requirements.txt
+
+# Run as a normal user. Created before the models are baked, so the cache belongs to it
+# without a second 1.5 GB chown layer.
+RUN useradd --create-home app && chown app /app
+USER app
 
 # Pre-download models at build time (cached in image layer)
 RUN python -c "\

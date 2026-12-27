@@ -3,8 +3,8 @@ tests/test_moneyball_weights.py
 
 QIL quality_modifier -> Moneyball weight override (B1, Job 2).
 Checks the precedence rule in resolve_moneyball_weights: a recognized
-quality_modifier (influential/emerging/classic) wins outright; "any"/"recent" fall
-through to moneyball_weights.json if present, else DEFAULT_MONEYBALL_WEIGHTS.
+quality_modifier (influential/emerging/classic) wins outright; "any"/"recent" use
+DEFAULT_MONEYBALL_WEIGHTS.
 """
 from datetime import datetime, timedelta
 
@@ -18,8 +18,7 @@ def test_recognized_modifier_overrides_default():
         assert weights is not pc.DEFAULT_MONEYBALL_WEIGHTS
 
 
-def test_any_and_recent_fall_back_to_default(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)  # no moneyball_weights.json here
+def test_any_and_recent_fall_back_to_default():
     assert pc.resolve_moneyball_weights("any") == pc.DEFAULT_MONEYBALL_WEIGHTS
     assert pc.resolve_moneyball_weights("recent") == pc.DEFAULT_MONEYBALL_WEIGHTS
 

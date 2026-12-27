@@ -77,7 +77,7 @@ def _reconstruct_minimal_paper(cached_paper: Dict[str, Any]) -> "pc.Paper":
     else is a placeholder -- age is passed to compute_impact separately, not
     derived from Paper.submitted_date, so it doesn't need to round-trip here."""
     return pc.Paper(
-        arxiv_id=cached_paper["paper_id"], title="", authors=[], email_domains=[],
+        arxiv_id=cached_paper["paper_id"], title="", authors=[],
         abstract="", submitted_date=None, pdf_url="", arxiv_url="",
         max_author_citations=cached_paper.get("max_author_citations", 0),
         citation_count=cached_paper.get("citation_count", 0),

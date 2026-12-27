@@ -15,7 +15,7 @@ def _make_paper(arxiv_id, authors, max_author_citations, citation_count, submitt
 
 
 def test_compute_cohorts_buckets_by_author_count_and_age(tmp_path):
-    from datetime import datetime, timedelta
+    from datetime import datetime
     recent = datetime.now().strftime("%Y-%m-%d")
 
     db = connect_lancedb(str(tmp_path / "db"))

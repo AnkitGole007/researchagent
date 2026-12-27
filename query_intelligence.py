@@ -376,6 +376,17 @@ QIL_OPENROUTER_MODEL = os.getenv("QIL_OPENROUTER_MODEL", "deepseek/deepseek-v4.1
 # a per-day one says minutes to hours, so waiting would only add latency.
 _RETRY_AFTER_CAP_S = 10.0
 
+# One total budget for the LLM tiers. Without it, stalled providers cost about
+# 150 s (timeouts x 2 attempts x 3 tiers) of the search's 270 s.
+QIL_DEADLINE_S = float(os.getenv("QIL_DEADLINE_S", "60"))
+# Do not start an attempt with less than this left.
+_MIN_CALL_S = 3.0
+
+
+def _time_left(deadline: Optional[float]) -> float:
+    """Seconds until a time.monotonic() deadline; infinite when there is none."""
+    return float("inf") if deadline is None else deadline - time.monotonic()
+
 
 def _retry_after_seconds(err: Exception) -> Optional[float]:
     """Seconds from a 429's retry-after header, or None when absent/unreadable."""
@@ -390,6 +401,7 @@ def _call_groq_llm(
     api_key: str,
     model: str = QIL_GROQ_MODEL,
     wait_on_429: bool = False,
+    deadline: Optional[float] = None,
 ) -> Tuple[Optional[dict], Optional[str]]:
     """QIL's Groq call. 600 output tokens fit qwen with reasoning off (launch
     plan L1); gpt-oss keeps 900 until 600 is tested (its output reached 489)."""
@@ -400,6 +412,7 @@ def _call_groq_llm(
         max_tokens=600 if model.startswith("qwen/") else 900,
         wait_on_429=wait_on_429,
         system=_LLM_SYSTEM,
+        deadline=deadline,
     )
 
 
@@ -411,6 +424,7 @@ def groq_json_call(
     wait_on_429: bool = False,
     system: Optional[str] = None,
     tag: str = "QIL",
+    deadline: Optional[float] = None,
 ) -> Tuple[Optional[dict], Optional[str]]:
     """
     Groq API call with structured JSON output. Shared by QIL and the batched
@@ -422,7 +436,8 @@ def groq_json_call(
     Returns
     -------
     (parsed_dict, None)     on success
-    (None, error_type)      on failure: "rate_limit" | "infra" | "parse" | "other".
+    (None, error_type)      on failure: "rate_limit" | "infra" | "parse" | "other" |
+    "deadline" (not enough time left before `deadline` for a call or a wait).
     Callers move to the next tier on every error type; the label is for logs.
     """
     try:
@@ -444,10 +459,14 @@ def groq_json_call(
     ]
 
     for attempt in range(2):
+        left = _time_left(deadline)
+        if left < _MIN_CALL_S:
+            return None, "deadline"
         try:
             # max_retries=0: the SDK would otherwise retry 429s itself (twice,
             # honouring retry-after), hiding the wait this function controls.
-            client = Groq(api_key=api_key, timeout=20.0, max_retries=0)
+            # A float timeout bounds each socket operation, not the whole call.
+            client = Groq(api_key=api_key, timeout=min(20.0, left), max_retries=0)
             extra_kwargs = {}
             if use_json_mode:
                 extra_kwargs["response_format"] = {"type": "json_object"}
@@ -485,6 +504,8 @@ def groq_json_call(
         except RateLimitError as e:
             wait = _retry_after_seconds(e)
             if wait_on_429 and attempt == 0 and wait is not None and wait <= _RETRY_AFTER_CAP_S:
+                if _time_left(deadline) < wait + _MIN_CALL_S:
+                    return None, "deadline"
                 logger.info("[%s][Groq] %s 429, waiting %.1f s once (retry-after)", tag, model, wait)
                 time.sleep(wait)
                 continue
@@ -493,7 +514,11 @@ def groq_json_call(
 
         except (APIConnectionError, APITimeoutError) as e:
             logger.warning("[%s][Groq] Connection/timeout (attempt %d): %s", tag, attempt + 1, e)
-            if attempt == 0:
+            # Under a deadline a stalled model gets no second try: the time goes
+            # to the next tier, which may be another provider.
+            if attempt == 0 and not (deadline is not None and isinstance(e, APITimeoutError)):
+                if _time_left(deadline) < 1 + _MIN_CALL_S:
+                    return None, "deadline"
                 time.sleep(1)
                 continue
             return None, "infra"
@@ -501,6 +526,8 @@ def groq_json_call(
         except InternalServerError as e:
             logger.warning("[%s][Groq] Internal server error (attempt %d): %s", tag, attempt + 1, e)
             if attempt == 0:
+                if _time_left(deadline) < 1 + _MIN_CALL_S:
+                    return None, "deadline"
                 time.sleep(1)
                 continue
             return None, "infra"
@@ -509,6 +536,8 @@ def groq_json_call(
             if e.status_code >= 500:
                 logger.warning("[%s][Groq] 5xx %d (attempt %d): %s", tag, e.status_code, attempt + 1, e)
                 if attempt == 0:
+                    if _time_left(deadline) < 1 + _MIN_CALL_S:
+                        return None, "deadline"
                     time.sleep(1)
                     continue
                 return None, "infra"
@@ -522,6 +551,8 @@ def groq_json_call(
         except Exception as e:
             logger.warning("[%s][Groq] Unexpected error (attempt %d): %s", tag, attempt + 1, e)
             if attempt == 0:
+                if _time_left(deadline) < 1 + _MIN_CALL_S:
+                    return None, "deadline"
                 time.sleep(1)
                 continue
             return None, "other"
@@ -533,6 +564,7 @@ def _call_openrouter_llm(
     brief: str,
     api_key: str,
     model: str = QIL_OPENROUTER_MODEL,
+    deadline: Optional[float] = None,
 ) -> Tuple[Optional[dict], Optional[str]]:
     """
     OpenRouter API call via OpenAI-compatible SDK. Last LLM tier, reached after
@@ -558,13 +590,16 @@ def _call_openrouter_llm(
     use_json_mode = True  # dropped on a 400 — see APIStatusError handler below
 
     for attempt in range(2):
+        left = _time_left(deadline)
+        if left < _MIN_CALL_S:
+            return None, "deadline"
         try:
             client = OpenAI(
                 api_key=api_key,
                 base_url="https://openrouter.ai/api/v1",
                 # DeepSeek V4.1 Flash QIL: median 4.0 s, max 13.9 s over 40 calls
                 # (2026-12-10 test run).
-                timeout=30.0,
+                timeout=min(30.0, left),  # per socket operation, not the whole call
                 max_retries=0,  # the loop below owns retries
                 default_headers={
                     "HTTP-Referer": "https://researchagent.streamlit.app",
@@ -607,6 +642,8 @@ def _call_openrouter_llm(
         except (APIConnectionError, APITimeoutError) as e:
             logger.warning("[QIL][OpenRouter] Connection/timeout (attempt %d): %s", attempt + 1, e)
             if attempt == 0:
+                if _time_left(deadline) < 1 + _MIN_CALL_S:
+                    return None, "deadline"
                 time.sleep(1)
                 continue
             return None, "infra"
@@ -615,6 +652,8 @@ def _call_openrouter_llm(
             if e.status_code >= 500:
                 logger.warning("[QIL][OpenRouter] 5xx %d (attempt %d): %s", e.status_code, attempt + 1, e)
                 if attempt == 0:
+                    if _time_left(deadline) < 1 + _MIN_CALL_S:
+                        return None, "deadline"
                     time.sleep(1)
                     continue
                 return None, "infra"
@@ -628,6 +667,8 @@ def _call_openrouter_llm(
         except Exception as e:
             logger.warning("[QIL][OpenRouter] Unexpected error (attempt %d): %s", attempt + 1, e)
             if attempt == 0:
+                if _time_left(deadline) < 1 + _MIN_CALL_S:
+                    return None, "deadline"
                 time.sleep(1)
                 continue
             return None, "other"
@@ -1381,15 +1422,20 @@ def analyse_query(
     # ── LLM tiers ─────────────────────────────────────────────────────────────
     groq_key = (groq_api_key or os.getenv("GROQ_API_KEY", "")).strip()
     or_key = (openrouter_api_key or os.getenv("OPENROUTER_API_KEY", "")).strip()
+    deadline = time.monotonic() + QIL_DEADLINE_S
     tiers = []
     if groq_key:
         tiers.append(("llm_groq", groq_model,
-                      lambda: _call_groq_llm(brief, groq_key, groq_model, wait_on_429=True)))
+                      lambda: _call_groq_llm(brief, groq_key, groq_model, wait_on_429=True,
+                                             deadline=deadline)))
         tiers.append(("llm_groq", groq_fallback_model,
-                      lambda: _call_groq_llm(brief, groq_key, groq_fallback_model)))
+                      lambda: _call_groq_llm(brief, groq_key, groq_fallback_model,
+                                             deadline=deadline)))
     if or_key:
         tiers.append(("llm_openrouter", openrouter_model,
-                      lambda: _call_openrouter_llm(brief, or_key, openrouter_model)
+                      # Time first: asking paid_call_allowed spends budget.
+                      lambda: (None, "deadline") if _time_left(deadline) < _MIN_CALL_S
+                      else _call_openrouter_llm(brief, or_key, openrouter_model, deadline=deadline)
                       if paid_call_allowed() else (None, "overflow budget spent")))
 
     for source, model, call in tiers:

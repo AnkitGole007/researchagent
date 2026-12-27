@@ -3,7 +3,6 @@ tests/test_eval_harness_judge.py
 Fixture-based, no network -- call_llm and _judge_llm_config are always
 monkeypatched. See docs/eval-harness-design.md 3.6.
 """
-import json
 
 import pytest
 

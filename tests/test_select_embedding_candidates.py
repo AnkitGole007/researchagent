@@ -31,7 +31,6 @@ def make_paper(arxiv_id: str) -> pc.Paper:
         arxiv_id=arxiv_id,
         title=f"Paper {arxiv_id}",
         authors=["Author"],
-        email_domains=[],
         abstract="Abstract text.",
         submitted_date=datetime(2025, 1, 1),
         pdf_url="",
@@ -51,8 +50,7 @@ def test_runs_without_streamlit_session_state():
          patch.object(pc, "get_lancedb_table", return_value=None), \
          patch.object(pc, "get_specter2_model", return_value=(None, None)), \
          patch.object(pc, "cross_encoder_rerank", side_effect=lambda ps, q, n3: ps), \
-         patch.object(pc, "extract_abstract_highlights", side_effect=lambda ps, q: ps), \
-         patch.object(pc, "enrich_paper_signals", side_effect=lambda ps: ps):
+         patch.object(pc, "extract_abstract_highlights", side_effect=lambda ps, q: ps):
         result = pc.select_embedding_candidates(
             "test query", _START, _END, emit=collect, qil_cache={},
         )
@@ -86,8 +84,7 @@ def test_qil_cache_persists_across_calls():
          patch.object(pc, "get_lancedb_table", return_value=None), \
          patch.object(pc, "get_specter2_model", return_value=(None, None)), \
          patch.object(pc, "cross_encoder_rerank", side_effect=lambda ps, q, n3: ps), \
-         patch.object(pc, "extract_abstract_highlights", side_effect=lambda ps, q: ps), \
-         patch.object(pc, "enrich_paper_signals", side_effect=lambda ps: ps):
+         patch.object(pc, "extract_abstract_highlights", side_effect=lambda ps, q: ps):
         pc.select_embedding_candidates("same query", _START, _END, emit=lambda *a: None, qil_cache=cache)
         pc.select_embedding_candidates("same query", _START, _END, emit=lambda *a: None, qil_cache=cache)
 
@@ -342,7 +339,6 @@ def test_lancedb_hybrid_stage1_is_id_only():
 
 def test_brief_filters_reach_stage1_then_relax_when_candidates_starve():
     """Entity filter is tried first, then dropped so the search still returns."""
-    import numpy as np
 
     table = _FakeTable(
         fts_rows=[{"arxiv_id": str(i)} for i in range(60)],
@@ -366,7 +362,6 @@ def test_brief_filters_reach_stage1_then_relax_when_candidates_starve():
          patch.object(pc, "get_specter2_model", return_value=(None, None)), \
          patch.object(pc, "cross_encoder_rerank", side_effect=lambda ps, q, n3: ps), \
          patch.object(pc, "extract_abstract_highlights", side_effect=lambda ps, q: ps), \
-         patch.object(pc, "enrich_paper_signals", side_effect=lambda ps: ps), \
          patch.object(pc, "hydrate_papers", side_effect=lambda hits: [make_paper(h.arxiv_id) for h in hits]):
         result = pc.select_embedding_candidates("brief", _START, _END, emit=lambda *a: None)
 
@@ -385,7 +380,6 @@ def test_not_terms_are_never_relaxed():
     """QIL's brief-extracted exclusions and the UI's exclude box both apply to
     every attempt in the relax ladder, including the widest one (2.5) --
     an explicit exclusion is a hard user request, not a starvation-relaxable filter."""
-    import numpy as np
 
     table = _FakeTable(
         fts_rows=[{"arxiv_id": str(i)} for i in range(60)],
@@ -409,7 +403,6 @@ def test_not_terms_are_never_relaxed():
          patch.object(pc, "get_specter2_model", return_value=(None, None)), \
          patch.object(pc, "cross_encoder_rerank", side_effect=lambda ps, q, n3: ps), \
          patch.object(pc, "extract_abstract_highlights", side_effect=lambda ps, q: ps), \
-         patch.object(pc, "enrich_paper_signals", side_effect=lambda ps: ps), \
          patch.object(pc, "hydrate_papers", side_effect=lambda hits: [make_paper(h.arxiv_id) for h in hits]):
         pc.select_embedding_candidates("brief", _START, _END, not_text="also-excluded", emit=lambda *a: None)
 

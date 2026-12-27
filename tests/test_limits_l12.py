@@ -96,8 +96,8 @@ def test_overflow_budget_stops_paid_summaries(api, monkeypatch):
     monkeypatch.setitem(limits.BUDGETS_USD, "overflow", 0.0002)  # room for one summary
     monkeypatch.setenv("OPENROUTER_API_KEY", "server-key")
     calls = []
-    monkeypatch.setattr(pc, "call_llm", lambda prompt, cfg, label="", max_output_tokens=None: calls.append(1) or "- ok")
-    p = lambda pid: pc.Paper(arxiv_id=pid, title="t", authors=[], email_domains=[], abstract="a",
+    monkeypatch.setattr(pc, "call_llm", lambda prompt, cfg, label="", **kw: calls.append(1) or "- ok")
+    p = lambda pid: pc.Paper(arxiv_id=pid, title="t", authors=[], abstract="a",
                              submitted_date=None, pdf_url="", arxiv_url="")
     assert summaries.summarize(p("1"))[0] == "- ok"
     assert summaries.summarize(p("2")) == (None, None, False)

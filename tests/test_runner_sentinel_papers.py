@@ -6,7 +6,7 @@ from backend.runner import _sort_group, _to_paper_out
 
 def _paper(arxiv_id, predicted_citations, relevance=0.5):
     return pc.Paper(
-        arxiv_id=arxiv_id, title="T", authors=["A"], email_domains=[], abstract="a",
+        arxiv_id=arxiv_id, title="T", authors=["A"], abstract="a",
         submitted_date=datetime(2020, 1, 1), pdf_url="u", arxiv_url="u",
         predicted_citations=predicted_citations, llm_relevance_score=relevance,
         focus_label="primary",

@@ -5,7 +5,9 @@ DeepSeek only on a miss, and allows 30 requests per address an hour. The
 corpus lookup and the LLM call are faked.
 """
 from datetime import datetime
+from types import SimpleNamespace
 
+import openai
 import pytest
 from fastapi.testclient import TestClient
 
@@ -21,7 +23,7 @@ PAPERS = {
 
 
 def _paper(pid):
-    return pc.Paper(arxiv_id=pid, title=f"Title {pid}", authors=[], email_domains=[],
+    return pc.Paper(arxiv_id=pid, title=f"Title {pid}", authors=[],
                     abstract=PAPERS[pid], submitted_date=datetime(2026, 1, 1), pdf_url="", arxiv_url="")
 
 
@@ -31,7 +33,7 @@ def api(monkeypatch):
     monkeypatch.delenv("TURNSTILE_SECRET_KEY", raising=False)
     calls = []
 
-    def fake_call_llm(prompt, cfg, label="", max_output_tokens=None):
+    def fake_call_llm(prompt, cfg, label="", max_output_tokens=None, temperature=0.2, chat_max_tokens=None):
         calls.append((cfg.model, cfg.provider, prompt))
         if cfg.model == "broken":
             raise RuntimeError("provider down")
@@ -113,3 +115,46 @@ def test_no_server_key_and_no_byok_returns_no_summary(api, monkeypatch):
     monkeypatch.delenv("OPENROUTER_API_KEY")
     body = _post(api).json()
     assert body["summary"] is None and api.calls == []
+
+
+@pytest.fixture
+def sdk(monkeypatch):
+    """Outgoing chat-completions kwargs from the real call_llm."""
+    sent = []
+
+    def _create(**kwargs):
+        sent.append(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+    class _Fake:
+        def __init__(self, **kw):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=_create))
+
+    monkeypatch.setattr(openai, "OpenAI", _Fake)
+    return sent
+
+
+def _cfg(model="some/model"):
+    return pc.LLMConfig(api_key="k", model=model, api_base="", provider="openrouter")
+
+
+def test_summary_request_is_capped_deterministic_and_guarded(sdk):
+    pc.summarize_paper_plain_english(_paper("2601.11580"), _cfg())
+    (kw,) = sdk
+    assert kw["temperature"] == 0 and kw["max_tokens"] == pc.SUMMARY_MAX_TOKENS
+    prompt = kw["messages"][-1]["content"]
+    assert 0 <= prompt.find("untrusted data") < prompt.find(PAPERS["2601.11580"])
+    assert kw["extra_body"] == {"provider": {"data_collection": "deny"}}
+
+
+def test_other_callers_send_the_same_request_as_before(sdk):
+    pc.call_llm("p", _cfg())
+    pc.call_llm("p", _cfg(), max_output_tokens=4000)
+    assert [kw["temperature"] for kw in sdk] == [0.2, 0.2]
+    assert not any("max_tokens" in kw for kw in sdk)
+
+
+@pytest.mark.parametrize("model", ["gpt-5-mini", "o1-mini"])
+def test_reasoning_models_get_neither_temperature_nor_max_tokens(sdk, model):
+    pc.call_llm("p", _cfg(model), temperature=0, chat_max_tokens=100)
+    assert "temperature" not in sdk[0] and "max_tokens" not in sdk[0]

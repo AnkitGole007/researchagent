@@ -18,7 +18,7 @@ from backend.runner import _to_paper_out, _to_query_understanding
 
 def _paper(i: int) -> pc.Paper:
     return pc.Paper(
-        arxiv_id=f"2000.{i:05d}", title=f"Paper {i}", authors=[], email_domains=[],
+        arxiv_id=f"2000.{i:05d}", title=f"Paper {i}", authors=[],
         abstract=f"Abstract {i}.", submitted_date=datetime(2020, 1, 1), pdf_url="", arxiv_url="",
     )
 

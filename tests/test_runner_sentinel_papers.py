@@ -46,3 +46,37 @@ def test_to_paper_out_marks_gated_distinctly_from_too_new():
     assert real.too_new is False
     assert real.gated is False
     assert real.score == 42.0
+
+
+def test_search_extracts_highlights_only_for_the_papers_it_can_show(monkeypatch):
+    """Highlights run after the cut to 20, best papers first, and before the
+    scoring step, whose bullets quote them."""
+    from backend import runner
+    from backend.models import SearchRequest
+
+    found = [_paper(f"p{i}", None) for i in range(60)]
+    for i, p in enumerate(found):
+        p.cross_encoder_score = 0.70 + i / 1000
+    asked = []
+
+    def highlight(papers, query):
+        asked.append(([p.arxiv_id for p in papers], query))
+        for p in papers:
+            p.matched_sentences, p.semantic_reason = [f"sentence {p.arxiv_id}"], "Matched"
+        return papers
+
+    def rank(papers, *_):
+        assert all(p.semantic_reason == "Matched" for p in papers)
+        return None, "rules"
+
+    monkeypatch.setattr(pc, "count_papers_in_range", lambda *a: 60)
+    monkeypatch.setattr(pc, "select_embedding_candidates", lambda *a, **k: found)
+    monkeypatch.setattr(pc, "extract_abstract_highlights", highlight)
+    monkeypatch.setattr(pc, "rank_free", rank)
+    done = list(runner.pipeline_events(SearchRequest(query="graph learning")))[-1]
+
+    assert done["type"] == "done" and len(done["papers"]) == 20
+    (ids, query), = asked
+    assert ids == [f"p{i}" for i in range(59, 39, -1)]
+    assert "graph learning" in query
+    assert all(p["evidence"] == [f"sentence {p['arxiv_id']}"] for p in done["papers"])

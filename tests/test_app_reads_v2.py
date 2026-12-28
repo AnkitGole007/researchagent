@@ -1,6 +1,6 @@
 """The app reading papers_v2 (PAPERS_TABLE=papers_v2), on a small real LanceDB database."""
 import json
-from datetime import date
+from datetime import date, datetime, timezone
 
 import numpy as np
 import pytest
@@ -51,6 +51,13 @@ def test_hydrate_keys_links_authors_and_citations(v2):
     assert a.authors == ["Ada Lovelace"] and (a.source, b.source) == ("arXiv", "OpenAlex")
     assert a.submitted_date.date() == date(2026, 12, 1)
     assert pc.get_paper("missing' OR 1=1 --") is None
+
+
+def test_health_describes_papers_v2_not_the_old_build_meta(v2, tmp_path):
+    (tmp_path / "build_meta.json").write_text('{"built_at": "2026-07-07T00:00:00+00:00", "corpus_size": 385655}')
+    meta = pc.read_build_meta()
+    age = datetime.now(timezone.utc) - datetime.fromisoformat(meta["built_at"])
+    assert meta["corpus_size"] == 3 and abs(age.total_seconds()) < 3600
 
 
 def test_date_window_and_both_search_arms(v2):

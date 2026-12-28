@@ -7,7 +7,7 @@ at a time inside a worker thread, so each heavy stage runs off the event loop
 while progress streams to the browser — same pattern as the reference repo's
 runner.py, but the actual pipeline calls and stage shape are re-derived from
 *this* repo's app.py (Query Intelligence -> LanceDB hybrid RRF -> SPECTER2 ->
-CrossEncoder -> highlights -> classify -> Moneyball), not copied
+CrossEncoder -> classify -> highlights -> Moneyball), not copied
 from the reference's stale SQLite/BM25 version (see docs/PLAN.md's F-01..F-06
 "Critical mismatch" note).
 
@@ -20,7 +20,7 @@ Stage mapping (to the frontend's 7-step loader — see frontend/src/App.jsx STEP
   0 Fetch & Filter     -> LanceDB date fetch + NOT-term filter
   1 Hybrid Retrieval   -> QIL (Stage 0) + LanceDB FTS+vector RRF (Stage 1)
   2 Semantic Rerank    -> SPECTER2 / MiniLM fallback (Stage 2)
-  3 Precision Rerank   -> CrossEncoder + abstract highlights (Stage 3-4)
+  3 Precision Rerank   -> CrossEncoder (Stage 3)
   4 Classify           -> scibert_classify_papers (CrossEncoder threshold / heuristic fallback)
   5 Impact Score       -> one batched LLM ranking call + Moneyball, or heuristic (launch plan L2)
 Summaries are not a search stage: backend/summaries.py makes one when a user
@@ -42,7 +42,6 @@ from .models import CriterionOut, PaperOut, QueryUnderstanding
 _QIL_CACHE: Dict[str, Any] = {}
 
 _STAGE_MARKERS: Tuple[Tuple[str, int], ...] = (
-    ("Stage 4", 3),
     ("Cross-Encoder", 3),
     ("Stage 3", 3),
     ("MiniLM Stage 2", 2),
@@ -205,7 +204,7 @@ def _log_retrieval_survival(ranked: List["pc.Paper"]) -> None:
     2.9: how deep into Stage 1's ranking the papers that actually survive to
     the final results came from, and how often each retrieval_source shows up
     among them -- not user-facing, just data to size search_k (currently
-    STAGE1_SEARCH_K=2000) and the FTS-only quota (STAGE2_FTS_QUOTA=50) from
+    STAGE1_SEARCH_K=2000) and the FTS-only quota (STAGE2_FTS_QUOTA, a quarter of the cut) from
     real usage instead of the debate's estimate. Ops log only.
     """
     if not ranked:
@@ -344,6 +343,9 @@ def pipeline_events(req):
     # guess -- this pool is already best-first-sorted, so slicing keeps the
     # strongest candidates.
     used_papers = used_papers[: pc.MIN_FOR_PREDICTION]
+    # Highlights only for papers that can be shown; the scoring bullets quote them.
+    semantic_query = ((cached_sq.semantic_query if cached_sq else None) or "").strip()
+    used_papers = pc.extract_abstract_highlights(used_papers, semantic_query or query_brief)
 
     # ---- Stage 5: batched LLM ranking + Moneyball (launch plan L2) ----
     # One call for the whole pool. BYOK first (scores with bullets); on any

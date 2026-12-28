@@ -259,3 +259,25 @@ class TestHeuristicClassify:
     def test_empty_returns_empty(self):
         result = heuristic_classify_papers_free([])
         assert result == []
+
+
+def test_cross_encoder_scores_stay_with_their_papers():
+    """Pairs are scored in length order, so each score must return to its own paper."""
+    from unittest.mock import patch
+    from backend import pipeline_core as pc
+
+    seen = []
+
+    class FakeModel:
+        def predict(self, pairs, batch_size):
+            seen.extend(len(text) for _, text in pairs)
+            return [float(text.split()[0]) for _, text in pairs]
+
+    papers = make_papers(3)
+    for p, (n, size) in zip(papers, ((1, 900), (3, 10), (2, 400))):
+        p.title, p.abstract = str(n), "x" * size
+    with patch.object(pc, "get_cross_encoder_model", return_value=FakeModel()):
+        ranked = pc.cross_encoder_rerank(papers, "query")
+    assert seen == sorted(seen)
+    assert [p.title for p in ranked] == ["3", "2", "1"]
+    assert ranked[0].cross_encoder_score > ranked[1].cross_encoder_score > ranked[2].cross_encoder_score

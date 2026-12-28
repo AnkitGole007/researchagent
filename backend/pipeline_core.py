@@ -33,7 +33,7 @@ import statistics
 import threading
 import time
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache, wraps
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -49,13 +49,14 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 # (this service: 4 vCPU) — PyTorch/OpenMP's thread count then oversubscribes
 # real cores 2x. Measured directly in production: SPECTER2's model+tokenizer
 # load (normally a few seconds) took 322.8s pinned to 8 threads on a 4-vCPU
-# box. os.sched_getaffinity(0) reports the actual cgroup-restricted CPU set
-# (Linux-only, which Cloud Run always is) — must be set before torch/numpy/
-# MKL are first imported anywhere.
+# box. os.sched_getaffinity(0) reports 8 there too, so the service sets
+# OMP_NUM_THREADS to its real vCPU count and that wins. Must be set before
+# torch/numpy/MKL are first imported anywhere.
 try:
     _cpu_count = len(os.sched_getaffinity(0))
 except AttributeError:
     _cpu_count = os.cpu_count() or 4
+_cpu_count = int(os.environ.get("OMP_NUM_THREADS") or _cpu_count)
 os.environ.setdefault("OMP_NUM_THREADS", str(_cpu_count))
 os.environ.setdefault("MKL_NUM_THREADS", str(_cpu_count))
 
@@ -529,8 +530,22 @@ def read_build_meta() -> Dict[str, Any]:
     then falls back to the repo-local data_pipeline/build_meta.json (where
     build_index.py writes it directly in local dev, a different path when
     CORPUS_DATA_DIR is set). Returns {} if neither exists -- never raises.
+    papers_v2 answers for itself: those files describe the old papers table.
     """
     import pathlib
+    from data_pipeline.schema import use_v2
+    if use_v2():
+        table = get_lancedb_table()
+        if table is None:
+            return {}
+        try:
+            # ponytail: last write to the table, so maintenance writes count as an update too.
+            # Use the pipeline's publish date once the weekly job writes one.
+            written = max(v["timestamp"] for v in table.list_versions())
+            return {"built_at": written.astimezone(timezone.utc).isoformat(), "corpus_size": table.count_rows()}
+        except Exception as exc:  # noqa: BLE001 - health must still answer
+            logging.warning("[read_build_meta] papers_v2 details unavailable: %s", exc)
+            return {}
     for candidate in (get_corpus_dir() / "build_meta.json", pathlib.Path("data_pipeline/build_meta.json")):
         if candidate.exists():
             try:
@@ -992,7 +1007,7 @@ def get_specter2_model():
         from transformers import AutoTokenizer
         import torch
         torch.set_num_threads(_cpu_count)
-        print(f"[SPECTER2] torch threads pinned to {_cpu_count} (os.cpu_count())")
+        print(f"[SPECTER2] torch threads pinned to {_cpu_count}")
 
         _t0 = time.time()
         tokenizer = AutoTokenizer.from_pretrained("allenai/specter2_base")
@@ -1049,23 +1064,27 @@ STAGE1_MIN_CANDIDATES = 50
 # 2.9's logged bm25_rank/faiss_rank survival data, not by re-guessing.
 STAGE1_SEARCH_K = 2000
 
+# Final Stage 2 cut size, feeding into Stage 3's CrossEncoder. The CrossEncoder's
+# time grows with it, so it is a setting. 100 keeps the quality of 200 in half the
+# time; 50 loses quality (blind tests on 79 briefs, 2026-12-27).
+STAGE2_N = int(os.getenv("STAGE2_N") or 100)
+
 # Base seats reserved in the Stage 2 cut for FTS-only rows regardless of dense
 # score (D11) -- SPECTER2 encodes topical neighbourhood, not lexical identity,
 # so a brief naming an exact model/dataset/author is exactly where the FTS arm
 # carries the signal and the dense arm may not. Tune from 2.9's retrieval_source
 # survival-rate data. Scaled per-request by intent -- see _intent_scaled_quota.
-STAGE2_FTS_QUOTA = 50
+# A quarter of the cut, so a small cut still leaves seats for dense rows.
+STAGE2_FTS_QUOTA = round(STAGE2_N / 4)
 
 # Bounds on _intent_scaled_quota's output, as a *ratio of whatever base_quota
 # it's given* -- not an absolute row count. Absolute bounds would silently
 # override a caller-supplied small base_quota (e.g. a test using quota=1 for
 # readability); a ratio preserves "clamp relative to what was configured" at
-# any base value. At the production default (50) this is 20..100, same as
+# any base value. At a base of 50 this is 20..100, same as
 # the original intent.
 STAGE2_FTS_QUOTA_MIN_RATIO = 0.4  # never let the exact-match protection disappear
 STAGE2_FTS_QUOTA_MAX_RATIO = 2.0  # never let it swallow the dense-scored majority
-
-STAGE2_N = 200  # final Stage 2 cut size, feeding into Stage 3's CrossEncoder
 
 
 def _join_where(*parts: Optional[str]) -> Optional[str]:
@@ -1211,8 +1230,8 @@ def _intent_scaled_quota(
 
     Clamped to a *ratio of base_quota* (min_ratio/max_ratio), not an absolute
     row count -- an absolute clamp would silently override a small
-    caller-supplied base_quota instead of scaling it. At the production
-    default (base_quota=50, ratios 0.4/2.0) that's 20..100; today's fixed
+    caller-supplied base_quota instead of scaling it. At
+    base_quota=50 (ratios 0.4/2.0) that's 20..100; today's fixed
     intent weights (0.8-1.4) never actually reach either bound, so the clamp
     is a safety margin against a future weight-table change, not a day-one
     behavior.
@@ -1285,7 +1304,7 @@ def get_cross_encoder_model():
         from sentence_transformers import CrossEncoder
         import torch
         torch.set_num_threads(_cpu_count)
-        logging.info("[CrossEncoder] torch threads pinned to %d (os.cpu_count())", _cpu_count)
+        logging.info("[CrossEncoder] torch threads pinned to %d", _cpu_count)
         # Swapped from bge-reranker-v2-m3 (568M) to gte-reranker-modernbert-base
         # (150M) — measured directly: bge-v2-m3 took 187s for 200 pairs on this
         # Cloud Run box (CPU-only, no GPU), pushing every real search past the
@@ -1320,7 +1339,12 @@ def cross_encoder_rerank(papers: List[Paper], query_brief: str, n3: int = 150) -
     try:
         print(f"[CrossEncoder] predict() starting on {len(pairs)} pairs...")
         _t0 = time.time()
-        scores = model.predict(pairs)
+        # Every pair is padded to the longest one in its batch, so similar lengths go
+        # together in small batches. Same scores, less padding to compute on CPU.
+        by_length = sorted(range(len(pairs)), key=lambda i: len(pairs[i][1]))
+        scores = [0.0] * len(pairs)
+        for i, score in zip(by_length, model.predict([pairs[i] for i in by_length], batch_size=4)):
+            scores[i] = score
         print(f"[CrossEncoder] predict() took {time.time() - _t0:.1f}s for {len(pairs)} pairs")
         scored = []
         for p, score in zip(papers, scores):
@@ -1533,10 +1557,6 @@ def select_embedding_candidates(
     emit("⏱ Stage 3: Cross-Encoder precision reranking...")
     stage3_papers = cross_encoder_rerank(stage2_papers, stage3_query, n3=max_candidates)
     emit(f"✅ Cross-Encoder selected {len(stage3_papers)} final candidates.")
-
-    # ─── Stage 4: Abstract Highlights Extraction ──────────────────────
-    emit("⏱ Stage 4: Extracting sentence-level abstract highlights...")
-    stage3_papers = extract_abstract_highlights(stage3_papers, stage3_query)
 
     return stage3_papers
 

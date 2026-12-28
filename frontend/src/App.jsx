@@ -10,7 +10,7 @@ const STEPS = [
   { n:"1", name:"Fetch & Filter", d:"Whole corpus → date window", t:"0.5s" },
   { n:"2", name:"Hybrid Retrieval", d:"QIL + LanceDB FTS/vector RRF", t:"1.5s" },
   { n:"3", name:"Semantic Rerank", d:"SPECTER2 asymmetric retrieval", t:"2.0s" },
-  { n:"4", name:"Precision Rerank", d:"CrossEncoder + highlights", t:"2.5s" },
+  { n:"4", name:"Precision Rerank", d:"CrossEncoder", t:"2.5s" },
   { n:"5", name:"Classify", d:"Primary / secondary / off-topic", t:"0.5s" },
   { n:"6", name:"Attention Score", d:"Moneyball cohort-percentile engine", t:"6.0s" },
 ];

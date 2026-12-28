@@ -228,7 +228,7 @@ def test_intent_scaled_quota_matches_real_qil_intent_weights():
         "novelty":      (0.8, 1.4, 36),
     }
     for intent, (w_fts, w_vec, expected) in cases.items():
-        got = pc._intent_scaled_quota(pc.STAGE2_FTS_QUOTA, w_fts, w_vec)
+        got = pc._intent_scaled_quota(50, w_fts, w_vec)
         assert got == expected, f"{intent}: expected {expected}, got {got}"
     # foundational (precise term matches) gets more room than novelty (topical breadth).
     assert cases["foundational"][2] > cases["novelty"][2]

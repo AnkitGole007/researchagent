@@ -61,11 +61,6 @@ os.environ.setdefault("OMP_NUM_THREADS", str(_cpu_count))
 os.environ.setdefault("MKL_NUM_THREADS", str(_cpu_count))
 
 try:
-    from sentence_transformers import SentenceTransformer  # type: ignore
-except ImportError:
-    SentenceTransformer = None  # type: ignore
-
-try:
     from google import genai  # type: ignore
     from google.genai import types as genai_types  # type: ignore
 except ImportError:
@@ -772,9 +767,17 @@ def _parse_genai_response(response) -> str:
     return getattr(response, "text", "")
 
 
+def _reply_text(resp, whole_text: bool, label: str) -> str:
+    choice = resp.choices[0]
+    if whole_text and choice.finish_reason == "length":
+        print(f"LLM reply cut off at the token limit ({label})")
+        return ""
+    return choice.message.content
+
+
 def call_llm(
     prompt: str, llm_config: LLMConfig, label: str = "", max_output_tokens: Optional[int] = None,
-    temperature: float = 0.2, chat_max_tokens: Optional[int] = None,
+    temperature: float = 0.2, chat_max_tokens: Optional[int] = None, whole_text: bool = False,
 ) -> str:
     """max_output_tokens is opt-in and wired for the gemini/vertex_gemini and
     anthropic branches: the eval harness's judge calls found live that Gemini's
@@ -785,7 +788,10 @@ def call_llm(
     chat_max_tokens is the max_tokens cap for the OpenAI-compatible and groq
     branches. It is separate from max_output_tokens because Groq counts
     max_tokens against its 8,000-tokens-a-minute limit, so sending rank_byok's
-    4000 there would break BYOK ranking on Groq."""
+    4000 there would break BYOK ranking on Groq.
+
+    whole_text is for text shown to a user as it is: DeepSeek answers without
+    thinking first, and a reply cut off at chat_max_tokens comes back as ""."""
     if not llm_config or not llm_config.api_key or not llm_config.api_key.strip():
         return ""
 
@@ -831,8 +837,12 @@ def call_llm(
                     # Launch plan guard "Provider privacy": no OpenRouter provider
                     # that trains on or stores prompts.
                     kwargs["extra_body"] = {"provider": {"data_collection": "deny"}}
+                    if whole_text and llm_config.model.startswith("deepseek/"):
+                        # Thinking counts against max_tokens: it cut off 3 of 5 summaries.
+                        # DeepSeek only, because some models refuse to run without it.
+                        kwargs["extra_body"]["reasoning"] = {"enabled": False}
                 resp = client.chat.completions.create(**kwargs)
-                return resp.choices[0].message.content
+                return _reply_text(resp, whole_text, label)
 
             elif llm_config.provider == "anthropic":
                 from anthropic import Anthropic
@@ -881,7 +891,7 @@ def call_llm(
                     temperature=temperature,
                     **cap_kwargs,
                 )
-                return response.choices[0].message.content
+                return _reply_text(response, whole_text, label)
 
             else:
                 raise ValueError(f"Unknown provider: {llm_config.provider}")
@@ -952,8 +962,9 @@ def _load_once(fn):
 
 @_load_once
 def get_local_embed_model():
-    if SentenceTransformer is None:
-        raise RuntimeError("sentence-transformers is not installed.")
+    # Imported here, not at the top: it pulls in torch and took 34 of the 38 s that
+    # Cloud Run needed to start, and the page does not need it.
+    from sentence_transformers import SentenceTransformer
     return SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
 
 
@@ -1372,6 +1383,7 @@ def select_embedding_candidates(
     max_candidates: int = 150,
     emit: Callable[[str, str], None] = _default_emit,
     qil_cache: Optional[dict] = None,
+    search_anyway: bool = False,
 ) -> List[Paper]:
     """
     4-stage hybrid search pipeline:
@@ -1429,6 +1441,9 @@ def select_embedding_candidates(
         except Exception as _qil_err:
             print(f"[QIL] query analysis failed: {_qil_err} — using raw brief")
             sq = None
+
+    if sq is not None and not sq.is_research_query and not search_anyway:
+        return []  # not a research topic: the caller reads the flag from qil_cache and offers "Search anyway"
 
     bm25_query = sq.bm25_query_string if sq and sq.bm25_keywords else None
     semantic_query = sq.semantic_query if sq and sq.semantic_query else None
@@ -2126,7 +2141,7 @@ def summarize_paper_plain_english(paper: Paper, llm_config: LLMConfig) -> str:
     if not (paper.abstract or "").strip():
         return ""
     return call_llm(SUMMARY_PROMPT.format(title=paper.title, abstract=paper.abstract), llm_config,
-                    label="plain_english_summary", temperature=0, chat_max_tokens=SUMMARY_MAX_TOKENS)
+                    label="plain_english_summary", temperature=0, chat_max_tokens=SUMMARY_MAX_TOKENS, whole_text=True)
 
 
 def get_paper(arxiv_id: str) -> Optional[Paper]:

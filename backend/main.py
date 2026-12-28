@@ -69,6 +69,15 @@ def _warm_corpus() -> None:
     threading.Thread(target=_run, daemon=True).start()
 
 
+@app.get("/api/warm")
+def warm():
+    """Return once the models are loaded. The page calls this on open: Cloud Run all but
+    stops the CPU between requests, so the background load above stalls without one."""
+    if not LIGHT:
+        pc.warm_models()
+    return {"ready": True}
+
+
 @app.get("/api/health")
 def health():
     if LIGHT:

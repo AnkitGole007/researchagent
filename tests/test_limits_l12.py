@@ -5,6 +5,10 @@ Runs on the in-memory store. The Firestore store has the same interface and
 is checked live once Firestore is enabled in the project.
 """
 import json
+import os
+import pathlib
+import subprocess
+import sys
 import time
 
 import pytest
@@ -172,3 +176,28 @@ def test_config_hides_site_key_when_turnstile_is_off(api, monkeypatch):
     assert api.get("/api/config").json()["turnstile_site_key"] == ""
     monkeypatch.setenv("TURNSTILE_SECRET_KEY", "s")
     assert api.get("/api/config").json()["turnstile_site_key"] == "1x00000000000000000000AA"
+
+
+def _in_fresh_python(code, **env):
+    clean = {k: v for k, v in os.environ.items() if k not in ("SEARCHES_PER_DAY", "OVERFLOW_BUDGET_USD", "STORE_BACKEND", "MAX_INSTANCES")}
+    root = pathlib.Path(__file__).resolve().parent.parent
+    return subprocess.run([sys.executable, "-c", code], cwd=root, env={**clean, **env}, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def test_app_wide_limits_are_shared_out_when_instances_count_alone():
+    code = "from backend import limits as l; print(l.SEARCHES_PER_DAY, round(l.BUDGETS_USD['overflow'], 2))"
+    assert _in_fresh_python(code) == "33 0.12"  # 3 instances, so 99 searches in total
+    assert _in_fresh_python(code, STORE_BACKEND="firestore") == "100 0.35"  # one shared count
+
+
+def test_the_server_starts_without_the_model_libraries():
+    """They took 34 of 38 s to import on Cloud Run, before the page could open."""
+    code = "import sys, backend.main; print([m for m in ('torch', 'sentence_transformers', 'transformers') if m in sys.modules])"
+    assert _in_fresh_python(code) == "[]"
+
+
+def test_warm_waits_for_the_models(monkeypatch):
+    calls = []
+    monkeypatch.setattr(pc, "warm_models", lambda: calls.append(1))
+    assert TestClient(main.app).get("/api/warm").json() == {"ready": True}
+    assert calls == [1]

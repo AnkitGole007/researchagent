@@ -33,7 +33,7 @@ def api(monkeypatch):
     monkeypatch.delenv("TURNSTILE_SECRET_KEY", raising=False)
     calls = []
 
-    def fake_call_llm(prompt, cfg, label="", max_output_tokens=None, temperature=0.2, chat_max_tokens=None):
+    def fake_call_llm(prompt, cfg, label="", max_output_tokens=None, temperature=0.2, chat_max_tokens=None, whole_text=False):
         calls.append((cfg.model, cfg.provider, prompt))
         if cfg.model == "broken":
             raise RuntimeError("provider down")
@@ -124,7 +124,7 @@ def sdk(monkeypatch):
 
     def _create(**kwargs):
         sent.append(kwargs)
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"), finish_reason="stop")])
 
     class _Fake:
         def __init__(self, **kw):
@@ -145,6 +145,23 @@ def test_summary_request_is_capped_deterministic_and_guarded(sdk):
     prompt = kw["messages"][-1]["content"]
     assert 0 <= prompt.find("untrusted data") < prompt.find(PAPERS["2601.11580"])
     assert kw["extra_body"] == {"provider": {"data_collection": "deny"}}
+
+
+def test_deepseek_summary_does_not_think_first(sdk):
+    pc.summarize_paper_plain_english(_paper("2601.11580"), _cfg("deepseek/deepseek-v4.1-flash"))
+    pc.call_llm("p", _cfg("deepseek/deepseek-v4.1-flash"))  # other callers keep the model's default
+    assert sdk[0]["extra_body"]["reasoning"] == {"enabled": False}
+    assert "reasoning" not in sdk[1]["extra_body"]
+
+
+def test_cut_off_summary_is_not_shown_or_saved(monkeypatch):
+    monkeypatch.setattr(store, "_store", store.MemoryStore())
+    monkeypatch.setenv("OPENROUTER_API_KEY", "server-key")
+    reply = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="- Half a sen"), finish_reason="length")])
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kw: reply)))
+    monkeypatch.setattr(openai, "OpenAI", lambda **kw: client)
+    assert summaries.summarize(_paper("2601.11580")) == (None, None, False)
+    assert store.get_store().get("summaries", "2601.11580") is None
 
 
 def test_other_callers_send_the_same_request_as_before(sdk):

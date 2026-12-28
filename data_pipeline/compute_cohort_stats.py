@@ -14,7 +14,7 @@ cohort distributions shift slowly, so this doesn't need to run per-search.
 Usage:
     python data_pipeline/compute_cohort_stats.py --local <path>
     python data_pipeline/compute_cohort_stats.py   # R2
-    PAPERS_TABLE=papers_v2 reads the v2 tables and writes cohort_stats_v2
+    Reads the v2 tables and writes cohort_stats_v2. PAPERS_TABLE=papers does the old ones
 """
 import argparse
 import json

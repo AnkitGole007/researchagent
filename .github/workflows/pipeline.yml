@@ -32,6 +32,7 @@ jobs:
     timeout-minutes: 30
 
     env:
+      PAPERS_TABLE: papers  # this is the old pipeline, so it keeps to the old tables
       S2_API_KEY: ${{ secrets.S2_API_KEY }}
       OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
       # GitHub auto-provides this per run -- no manual secret needed. Lifts the

@@ -28,6 +28,7 @@ class SearchRequest(BaseModel):
     date_range: DateRange = Field("Last Month", description="Recency window")
     provider: Provider = Field("basic", description="Reasoning provider. \"basic\" = no user key: free Groq ranking, else rules + CrossEncoder")
     max_results: int = Field(20, ge=1, le=20, description="How many top-ranked papers to recommend (out of however many classify as relevant)")
+    search_anyway: bool = Field(False, description="Search even if the query does not look like a research topic")
     api_key: Optional[str] = Field(None, description="Provider API key (in-memory only, never persisted)")
     model: Optional[str] = Field(None, description="Chat model id for the chosen provider")
 
@@ -81,7 +82,8 @@ class QueryUnderstanding(BaseModel):
     excluded_terms: List[str] = Field(default_factory=list)
     quality_modifier: str = "any"
     source: str = "rules"  # "llm_groq" | "llm_openrouter" | "rules"
-    # False only when the LLM said the brief is not a research request (research gate).
+    # False only when the LLM said the brief is not a research request. The search then
+    # stops before retrieval unless the user picks "Search anyway".
     is_research_query: bool = True
     # Brief-sourced hard filters (R6/R7). These narrow the LanceDB search, so they
     # must be visible — a filter the user can't see is one they can't correct.

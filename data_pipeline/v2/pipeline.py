@@ -1,9 +1,9 @@
 """The v2 data pipeline (docs/data-layer-v2-design.md). One command line for every step.
 Writes only to the folders given, never to R2.
 
-    python -m data_pipeline.v2.pipeline build --month 2026-03 --out "D:/B2 Foundation/v2_pilot"
-    python -m data_pipeline.v2.pipeline build --from 2024-12 --to 2026-12 --out "D:/B2 Foundation/v2_backfill"
-    python -m data_pipeline.v2.pipeline vectors --db "D:/B2 Foundation/v2_pilot/lancedb" --check 300 --fill
+    python -m data_pipeline.v2.pipeline build --month 2026-03 --out "E:/researchagent/pilots/v2_pilot"
+    python -m data_pipeline.v2.pipeline build --from 2024-12 --to 2026-12 --out "E:/researchagent/databases/v2_backfill"
+    python -m data_pipeline.v2.pipeline vectors --db "E:/researchagent/pilots/v2_pilot/lancedb" --check 300 --fill
 
 build    harvest arXiv cs (records whose v1 date is in the month), fetch OpenAlex CS works
          with an abstract published in the month, resolve identities, look up S2 for
@@ -441,7 +441,7 @@ def main() -> None:
     b.add_argument("--out", required=True)
     b.add_argument("--fetch-only", action="store_true", help="save the arXiv and OpenAlex raw pages, then stop")
     b.add_argument("--raw", default="", help="raw page folder, default <out>/raw (share one across builds)")
-    b.add_argument("--dblp", default=os.environ.get("RA_DBLP_DUMP", "D:/B2 Foundation/v2_pilot/dblp/dblp.xml.gz"),
+    b.add_argument("--dblp", default=os.environ.get("RA_DBLP_DUMP", "E:/researchagent/pilots/v2_pilot/dblp/dblp.xml.gz"),
                    help="DBLP dump for the venue rule, at most 45 days old")
     b.add_argument("--env", default=os.environ.get("RA_ENV_FILE", "D:/B2 Foundation/researchagent/.env"))
     b.add_argument("--old-db", default=os.environ.get("RA_OLD_DB", "D:/B2 Foundation/researchagent/data_pipeline/lancedb"),

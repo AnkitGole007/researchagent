@@ -87,7 +87,9 @@ def test_empty_fame_never_claims_traction(v2):
     assert "not yet available" in pc._fame_bullet(h_fame, p.max_author_citations, p.enriched_at)
 
 
-def test_old_table_stays_the_default(monkeypatch):
+def test_v2_is_the_default_and_the_old_table_needs_asking(monkeypatch):
     monkeypatch.delenv("PAPERS_TABLE", raising=False)
+    assert schema.use_v2()  # a deploy that forgets the setting must not read the old table
+    monkeypatch.setenv("PAPERS_TABLE", "papers")
     assert not schema.use_v2()
     assert pc._date_where("2026-01-01", "2026-02-01") == "submitted_date >= '2026-01-01' AND submitted_date <= '2026-02-01T23:59:59'"

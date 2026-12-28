@@ -240,6 +240,11 @@ def _stage(index: int, status: str, name: str, detail: str = "") -> Dict[str, An
     return {"type": "stage", "index": index, "status": status, "name": name, "detail": detail}
 
 
+# The page says "no strong matches" when even the best paper scores this or less (0-10, ranking LLM).
+# Measured 2026-12-27 with gpt-oss-120b only: 15 graded real queries had a best score of 7 to 9,
+# 5 of 8 queries the database cannot answer had 0 to 3. Not yet measured with qwen.
+WEAK_MATCH_MAX_UTILITY = 3
+
 STAGE_NAMES = [
     "Fetch & Filter",
     "Hybrid Retrieval",
@@ -287,6 +292,7 @@ def pipeline_events(req):
         llm_config=llm_config,
         max_candidates=150,
         qil_cache=_QIL_CACHE,
+        search_anyway=req.search_anyway,
     ):
         if kind == "msg":
             target_stage = _classify_stage_message(payload)
@@ -298,13 +304,17 @@ def pipeline_events(req):
                 yield _stage(current_ui_stage, "start", STAGE_NAMES[current_ui_stage], payload)
         elif kind == "result":
             candidates = payload or []
+    cached_sq = _QIL_CACHE.get(qil_key)
+    if cached_sq is not None and not cached_sq.is_research_query and not req.search_anyway:
+        yield {"type": "error", "search_anyway": True,
+               "message": "This does not look like a research topic. Describe the papers you want to find, or search anyway."}
+        return
     yield _stage(current_ui_stage, "done", STAGE_NAMES[current_ui_stage], f"{len(candidates)} candidates")
 
     # select_embedding_candidates writes its StructuredQuery into _QIL_CACHE under
     # this same key (pipeline_core.py's Stage 0) — fetched once here and reused
     # below, regardless of provider (QIL's own Groq/OpenRouter key is independent
     # of the reasoning provider the user picked).
-    cached_sq = _QIL_CACHE.get(qil_key)
     query_understanding = _to_query_understanding(cached_sq)
 
     # 2.10: the old fallback here (`candidates = current`) substituted the raw,
@@ -362,6 +372,10 @@ def pipeline_events(req):
     else:
         used_papers = pc.assign_heuristic_citations_free(used_papers)
 
+    # Before the cut to max_results, so the notice does not depend on the slider.
+    utilities = [p.llm_utility for p in used_papers if p.llm_utility is not None]
+    weak_match = bool(utilities) and max(utilities) <= WEAK_MATCH_MAX_UTILITY
+
     primaries = [p for p in used_papers if p.focus_label == "primary"]
     secondaries = [p for p in used_papers if p.focus_label == "secondary"]
     others = [p for p in used_papers if p.focus_label not in ("primary", "secondary")]
@@ -386,5 +400,6 @@ def pipeline_events(req):
         # search can fall back to free Groq or rules). premium arrives with L13.
         "tier": "byok" if is_llm else ("basic" if ranked_by == "rules" else "free"),
         "ranked_by": ranked_by,
+        "weak_match": weak_match,
         "query_understanding": query_understanding.model_dump() if query_understanding else None,
     }

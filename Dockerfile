@@ -15,6 +15,8 @@ ENV PYTHONUNBUFFERED=1
 ENV PIP_NO_CACHE_DIR=1
 ENV HF_HOME=/app/.cache/huggingface
 ENV PORT=8080
+# Cloud Run reports the host's 8 CPUs. Keep this equal to the service's vCPU count.
+ENV OMP_NUM_THREADS=4
 
 COPY requirements.txt .
 RUN pip install --upgrade pip && pip install -r requirements.txt

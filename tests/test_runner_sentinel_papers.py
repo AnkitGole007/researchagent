@@ -80,3 +80,41 @@ def test_search_extracts_highlights_only_for_the_papers_it_can_show(monkeypatch)
     assert ids == [f"p{i}" for i in range(59, 39, -1)]
     assert "graph learning" in query
     assert all(p["evidence"] == [f"sentence {p['arxiv_id']}"] for p in done["papers"])
+
+
+def _run(monkeypatch, utilities, research=True, **req):
+    """One search with everything slow faked. Returns the last event."""
+    import hashlib
+
+    from backend import runner
+    from backend.models import SearchRequest
+    from query_intelligence import StructuredQuery
+
+    query = "graph learning"
+    sq = StructuredQuery(intent="general", semantic_query=query, bm25_keywords=[], raw_brief=query, is_research_query=research)
+    monkeypatch.setattr(runner, "_QIL_CACHE", {hashlib.md5(pc.build_query_brief(query, "").lower().encode()).hexdigest(): sq})
+    found = [_paper(f"p{i}", None) for i in range(3)]
+    for p in found:
+        p.cross_encoder_score = 0.75
+    monkeypatch.setattr(pc, "count_papers_in_range", lambda *a: 3)
+    monkeypatch.setattr(pc, "_get_lancedb_table_cached", lambda: None)
+    if research or req.get("search_anyway"):
+        monkeypatch.setattr(pc, "select_embedding_candidates", lambda *a, **k: found)
+    monkeypatch.setattr(pc, "extract_abstract_highlights", lambda papers, q: papers)
+    monkeypatch.setattr(pc, "rank_free", lambda *a: (utilities and [(u, None) for u in utilities], "m" if utilities else "rules"))
+    return list(runner.pipeline_events(SearchRequest(query=query, **req)))[-1]
+
+
+def test_a_query_that_is_not_research_stops_before_the_search(monkeypatch):
+    monkeypatch.setattr(pc, "get_specter2_model", lambda: 1 / 0)  # Stage 1 must never start
+    end = _run(monkeypatch, None, research=False)
+    assert end["type"] == "error" and end["search_anyway"] is True
+    assert _run(monkeypatch, None, research=False, search_anyway=True)["type"] == "done"
+
+
+def test_weak_match_needs_an_llm_that_found_nothing_good(monkeypatch):
+    from backend.runner import WEAK_MATCH_MAX_UTILITY as low
+
+    assert _run(monkeypatch, [low, 0, 0])["weak_match"] is True
+    assert _run(monkeypatch, [0, 0, low + 1], max_results=1)["weak_match"] is False
+    assert _run(monkeypatch, None)["weak_match"] is False  # ranked by rules: nothing is known

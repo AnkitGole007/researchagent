@@ -24,7 +24,12 @@ import requests
 from .store import get_store
 
 SEARCHES_PER_IP_HOUR = int(os.getenv("SEARCHES_PER_IP_HOUR", "10"))
-SEARCHES_PER_DAY = int(os.getenv("SEARCHES_PER_DAY", "200"))
+# App-wide daily limits. 100 searches, because free Groq allows 100 requests a day for each
+# of our two models, and a search takes one for the query and one for the ranking.
+# Without Firestore each instance counts alone, so each
+# one gets an equal share, and all of them together stay inside the limit.
+_SHARES = 1 if os.getenv("STORE_BACKEND", "memory") == "firestore" else max(1, int(os.getenv("MAX_INSTANCES", "3")))
+SEARCHES_PER_DAY = int(os.getenv("SEARCHES_PER_DAY", "100")) // _SHARES
 SUMMARIES_PER_IP_HOUR = int(os.getenv("SUMMARIES_PER_IP_HOUR", "30"))
 RATE_LIMITS_ENABLED = os.getenv("RATE_LIMITS_ENABLED", "true").lower() not in ("0", "false", "no")
 RESULT_CACHE_TTL_S = 24 * 3600
@@ -33,8 +38,8 @@ RESULT_CACHE_TTL_S = 24 * 3600
 # DeepSeek plus summaries. premium: the re-rank sample (L13). Separate, so the
 # overflow cannot eat the premium sample.
 BUDGETS_USD = {
-    "overflow": float(os.getenv("OVERFLOW_BUDGET_USD", "0.35")),
-    "premium": float(os.getenv("PREMIUM_BUDGET_USD", "0.25")),
+    "overflow": float(os.getenv("OVERFLOW_BUDGET_USD", "0.35")) / _SHARES,
+    "premium": float(os.getenv("PREMIUM_BUDGET_USD", "0.25")) / _SHARES,
 }
 # Measured mean cost per call (launch plan, Capacity and router runs). Counted
 # before the call, so a failed call still counts: the budget errs low.
@@ -99,7 +104,7 @@ def result_key(req) -> Optional[str]:
     if req.provider != "basic":
         return None
     norm = lambda t: re.sub(r"\s+", " ", (t or "").strip().lower())
-    raw = "|".join([norm(req.query), norm(req.exclude), req.date_range, str(req.max_results)])
+    raw = "|".join([norm(req.query), norm(req.exclude), req.date_range, str(req.max_results), str(req.search_anyway)])
     return hashlib.sha256(raw.encode()).hexdigest()
 
 

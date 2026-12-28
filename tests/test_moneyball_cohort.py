@@ -1,7 +1,14 @@
+import pytest
 import re
 from datetime import datetime, timedelta
 
 from backend import pipeline_core as pc
+
+
+@pytest.fixture(autouse=True)
+def _old_table(monkeypatch):
+    """These tests use the old papers table's columns."""
+    monkeypatch.setenv("PAPERS_TABLE", "papers")
 
 
 def test_author_count_bucket_boundaries():

@@ -38,7 +38,7 @@
       "runtimeExecutable": "D:\\B2 Foundation\\researchagent\\.venv\\Scripts\\python.exe",
       "runtimeArgs": [
         "-c",
-        "import os; os.environ['PAPERS_TABLE']='papers_v2'; os.environ['CORPUS_DATA_DIR']='E:/v2_backfill/lancedb'; os.environ['VERTEX_FREE_TIER_ENABLED']='false'; import uvicorn; uvicorn.run('backend.main:app', port=8000)"
+        "import os; os.environ['PAPERS_TABLE']='papers_v2'; os.environ['CORPUS_DATA_DIR']='E:/researchagent/databases/v2_backfill/lancedb'; os.environ['VERTEX_FREE_TIER_ENABLED']='false'; import uvicorn; uvicorn.run('backend.main:app', port=8000)"
       ],
       "port": 8000
     }

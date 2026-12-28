@@ -16,11 +16,18 @@ happens after the Stage 2 cut, on ~200 ids, not up front on the whole pool.
 Imports from backend.pipeline_core (F-02's port), not app.py — app.py was
 retired in F-06 once the FastAPI/React stack replaced the Streamlit UI.
 """
+import pytest
 from datetime import date, datetime
 from unittest.mock import patch
 
 from backend import pipeline_core as pc
 from query_intelligence import HardFilters
+
+@pytest.fixture(autouse=True)
+def _old_table(monkeypatch):
+    """These tests use the old papers table's columns."""
+    monkeypatch.setenv("PAPERS_TABLE", "papers")
+
 
 _START = date(2026, 1, 1)
 _END = date(2026, 6, 30)
@@ -66,6 +73,7 @@ def test_qil_cache_persists_across_calls():
     call_count = {"n": 0}
 
     class _FakeSQ:
+        is_research_query = True
         source = "rules"
         intent = "novelty"
         quality_modifier = "recent"
@@ -347,6 +355,7 @@ def test_brief_filters_reach_stage1_then_relax_when_candidates_starve():
     )
 
     class _SQ:
+        is_research_query = True
         source = "rules"
         intent = "specific"
         quality_modifier = "any"
@@ -388,6 +397,7 @@ def test_not_terms_are_never_relaxed():
     )
 
     class _SQ:
+        is_research_query = True
         source = "rules"
         intent = "specific"
         quality_modifier = "any"

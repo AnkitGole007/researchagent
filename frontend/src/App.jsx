@@ -56,9 +56,8 @@ const PAGE_SIZE = 10;
 const QUERY_MAX = 2000;
 const EXCLUDE_MAX = 300;
 
-// F12: arXiv scout is due every 2 days once cron is on -- 3 days gives a day
-// of buffer before flagging staleness to the user.
-const STALE_DAYS_THRESHOLD = 3;
+// The database is updated once a week. 10 days means one weekly update was missed.
+const STALE_DAYS_THRESHOLD = 10;
 
 // Truncated page-number list for the pagination footer, e.g. [1,'…',4,5,6,'…',12].
 // Always keeps the first/last page and a small window around the current one so
@@ -480,13 +479,26 @@ export default function App() {
     (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")
   );
   const [health, setHealth] = useState(null);
+  const [waking, setWaking] = useState(false);
+  const [offerAnyway, setOfferAnyway] = useState(false);
+  const [queued, setQueued] = useState(false);
   const corpusSize = health?.corpus_size ? health.corpus_size.toLocaleString("en-US") : "Hundreds of thousands of";
   const ref = useRef(null);
 
   useEffect(() => { localStorage.setItem("theme", theme); }, [theme]);
   useEffect(() => {
-    fetch("/api/health").then(r => r.json()).then(setHealth).catch(() => {});
+    // After a quiet period the server still has to load its models. The open
+    // /api/warm request keeps its CPU running, and the note shows only if it takes a while.
+    const slow = setTimeout(() => setWaking(true), 2000);
+    fetch("/api/health").then(r => r.json()).then(setHealth).catch(() => {})
+      .then(() => fetch("/api/warm")).catch(() => {})
+      .finally(() => { clearTimeout(slow); setWaking(false); });
   }, []);
+  const wakingNote = waking && (
+    <p role="status" style={{ textAlign:"center", margin:"12px 0 0", fontSize:12, color:"var(--dim)" }}>
+      Starting the search engine. Your first search may take up to a minute longer.
+    </p>
+  );
 
   // Turnstile (launch plan L12). Off when the server has no site key. The
   // widget stays hidden unless Cloudflare wants an interaction; a passed check
@@ -530,31 +542,39 @@ export default function App() {
     setModel(next === "basic" ? "" : (MODELS[next][0] || ""));
   };
 
-  const search = () => {
+  // `anyway`: the user chose to search although the query did not look like a research topic.
+  const search = (anyway = false) => {
     if (!canSearch) return;
     setError(null);
+    setOfferAnyway(false);
     setView("loading");
     setStep(0);
     setStageDetails({});
     setPage(0);
     setRailOpen(true);
+    // Each server runs one search at a time. A search that has a server reports its first
+    // step at once, so silence means it is still waiting for one.
+    const wait = setTimeout(() => setQueued(true), 5000);
+    const started = () => { clearTimeout(wait); setQueued(false); };
     streamSearch(
       {
-        query: q, exclude, date_range: range, provider, max_results: maxResults,
+        query: q, exclude, date_range: range, provider, max_results: maxResults, search_anyway: anyway,
         api_key: needsKey ? apiKey : null,
         model: provider !== "basic" ? (model || MODELS[provider][0] || "") : null,
       },
       {
         onStage: (ev) => {
+          started();
           if (ev.detail) setStageDetails(prev => ({ ...prev, [ev.index]: ev.detail }));
           if (ev.status === "done") setStep(ev.index + 1);
         },
         onDone: (res) => {
+          started();
           setPapers(res.papers);
           setMeta(res);
           setTimeout(() => { setView("results"); setRailOpen(false); }, 400);
         },
-        onError: (msg) => { setError(msg); setView("home"); },
+        onError: (msg, canSearchAnyway) => { started(); setError(msg); setOfferAnyway(!!canSearchAnyway); setView("home"); },
       }
     );
   };
@@ -863,7 +883,7 @@ export default function App() {
                   fontSize:11, color:"var(--dim)", fontFamily:"var(--sans)", padding:"6px 2px",
                   display:"flex", alignItems:"center", gap:3,
                 }}>Exclude topics <Chev open={showExclude} s={10}/></button>
-                <button onClick={search} disabled={!canSearch} style={{
+                <button onClick={() => search()} disabled={!canSearch} style={{
                   marginLeft:"auto",
                   background:canSearch?"var(--teal)":"var(--line)",
                   color:canSearch?"#fff":"var(--dim)",
@@ -913,9 +933,13 @@ export default function App() {
               )}
             </div>
 
+            {wakingNote}
             {error && (
               <div style={{ marginTop:16, padding:"10px 14px", borderRadius:10, background:"var(--error-bg)", border:"1px solid var(--error-border)", color:"var(--error-fg)", fontSize:12.5, lineHeight:1.5 }}>
                 {error}
+                {offerAnyway && (
+                  <button onClick={() => search(true)} style={{ display:"block", margin:"8px 0 0", padding:"6px 14px", borderRadius:8, border:"1px solid var(--error-border)", background:"none", color:"var(--error-fg)", fontSize:12, fontWeight:600, fontFamily:"var(--sans)", cursor:"pointer" }}>Search anyway</button>
+                )}
               </div>
             )}
 
@@ -940,6 +964,11 @@ export default function App() {
             {view === "loading" && (
               <div style={{ textAlign:"center", padding:"96px 20px", color:"var(--dim)", fontSize:13 }}>
                 Results will appear on the left once the search finishes — track progress in the rail.
+                {wakingNote || (queued && (
+                  <p role="status" style={{ margin:"12px 0 0", fontSize:12 }}>
+                    All servers are busy. Your search starts as soon as one is free, usually within a minute or two.
+                  </p>
+                ))}
               </div>
             )}
 
@@ -976,6 +1005,11 @@ export default function App() {
 
                 {/* Scrollable list — the only part of the shell that scrolls; rail and header/footer stay put. */}
                 <div className="results-scroll" style={{ flex:1, minHeight:0, overflowY:"auto", padding:"16px 20px" }}>
+                  {meta?.weak_match && (
+                    <div role="status" style={{ padding:"10px 14px", marginBottom:14, borderRadius:10, border:"1px solid var(--line)", fontSize:12.5, lineHeight:1.5, color:"var(--dim)" }}>
+                      No strong matches in our database for this query and time range. These are the closest papers we found.
+                    </div>
+                  )}
                   {pagedPapers.map((p,i) => <Card key={p.arxiv_id} p={p} i={i} byok={byok} onSummary={addSummary}/>)}
 
                   {/*
@@ -1050,7 +1084,7 @@ export default function App() {
             apiKey={apiKey} setApiKey={setApiKey} model={model} setModel={setModel}
             needsKey={needsKey} exclude={exclude} setExclude={setExclude}
             showExclude={showExclude} setShowExclude={setShowExclude}
-            canSearch={canSearch} onSearch={search} error={error}
+            canSearch={canSearch} onSearch={() => search()} error={error}
             step={step} stageDetails={stageDetails} meta={meta}
             maxResults={maxResults} setMaxResults={setMaxResults}
           />

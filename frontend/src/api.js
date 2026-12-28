@@ -114,7 +114,7 @@ export async function streamSearch(req, { onStage, onDone, onError }) {
         });
       } else if (payload.type === "error" && !finished) {
         finished = true;
-        onError?.(payload.message);
+        onError?.(payload.message, payload.search_anyway);
       }
     }
   }

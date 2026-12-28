@@ -108,7 +108,7 @@ Then create a `.env` file in the main folder:
 | `OPENROUTER_API_KEY` | Paper summaries in free mode, and the paid backup for query reading. |
 | `R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET` | The paper database on Cloudflare R2. |
 | `CORPUS_DATA_DIR` | Path to a local copy of the database. R2 is not used when this is set. |
-| `PAPERS_TABLE` | Set it to `papers_v2` for the version 2 database, which today exists only as a local copy. The default is the older one. |
+| `PAPERS_TABLE` | The version 2 database (`papers_v2`) is the default. Set it to `papers` for the older one. |
 
 ### 4. Run the app:
 

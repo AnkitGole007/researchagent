@@ -36,10 +36,12 @@ from typing import Any, Dict, Generator, List, Optional, Tuple
 from . import pipeline_core as pc
 from .models import CriterionOut, PaperOut, QueryUnderstanding
 
-# Persistent QIL cache across requests within this process — same role as
-# app.py's st.session_state["_qil_cache"], just process-scoped instead of
-# per-Streamlit-session (this backend has no per-user session concept yet).
-_QIL_CACHE: Dict[str, Any] = {}
+# Readings of earlier searches, so the same text with other settings costs no second LLM call:
+# {key: (expires, StructuredQuery)}. They hold the search text, so they go after 24 hours like the
+# results, and a search with the user's own key leaves none (the page's privacy text says both).
+# The daily search limit keeps it small.
+_QIL_CACHE: Dict[str, Tuple[float, Any]] = {}
+QIL_CACHE_TTL_S = 24 * 3600
 
 _STAGE_MARKERS: Tuple[Tuple[str, int], ...] = (
     ("Cross-Encoder", 3),
@@ -118,7 +120,7 @@ def _make_llm_config(req) -> pc.LLMConfig:
     # ollama_local needs no real key -- the OpenAI-compatible endpoint doesn't
     # validate it, but call_llm()'s "no key -> skip LLM call" guard would
     # otherwise treat this provider as unconfigured.
-    api_key = req.api_key or ("ollama" if provider == "ollama_local" else "")
+    api_key = (req.api_key or "").strip() or ("ollama" if provider == "ollama_local" else "")
     return pc.LLMConfig(
         api_key=api_key,
         model=req.model or "",
@@ -257,6 +259,14 @@ STAGE_NAMES = [
 
 def pipeline_events(req):
     """Synchronous generator yielding SSE event dicts. See module docstring for the stage mapping."""
+    try:
+        yield from _pipeline_events(req)
+    except pc.CorpusUnavailable:
+        logging.exception("[search] paper database not readable")
+        yield {"type": "error", "message": "The paper database is not available right now. Please try again in a minute."}
+
+
+def _pipeline_events(req):
     t0 = time.perf_counter()
     is_llm = req.provider in ("openai", "gemini", "groq", "anthropic", "openrouter", "ollama_local", "ollama_cloud")
     llm_config = _make_llm_config(req)
@@ -280,10 +290,18 @@ def pipeline_events(req):
 
     # ---- Stage 1-3 (UI): select_embedding_candidates' internal Stage 0-4 ----
     qil_key = hashlib.md5(query_brief.strip().lower().encode()).hexdigest()
+    now = time.time()
+    for k, (expires, _) in list(_QIL_CACHE.items()):
+        if expires <= now:
+            _QIL_CACHE.pop(k, None)
+    known = None if is_llm else _QIL_CACHE.get(qil_key)
+    readings: Dict[str, Any] = {qil_key: known[1]} if known else {}
     current_ui_stage = 1
     yield _stage(current_ui_stage, "start", STAGE_NAMES[current_ui_stage])
     candidates: List[pc.Paper] = []
-    for kind, payload, _level in _stream_call(
+    notices: List[str] = []  # what this search did differently, shown above the results
+    degraded = False  # part of the search was down, so this result is worth redoing soon
+    for kind, payload, level in _stream_call(
         pc.select_embedding_candidates,
         query_brief,
         start_date,
@@ -291,10 +309,14 @@ def pipeline_events(req):
         not_text=not_text,
         llm_config=llm_config,
         max_candidates=150,
-        qil_cache=_QIL_CACHE,
+        qil_cache=readings,
         search_anyway=req.search_anyway,
     ):
-        if kind == "msg":
+        if kind == "msg" and level in ("warning", "degraded"):
+            degraded = degraded or level == "degraded"
+            if payload not in notices:  # each retry of the search can say it again
+                notices.append(payload)
+        elif kind == "msg":
             target_stage = _classify_stage_message(payload)
             if target_stage != current_ui_stage:
                 yield _stage(current_ui_stage, "done", STAGE_NAMES[current_ui_stage])
@@ -304,14 +326,17 @@ def pipeline_events(req):
                 yield _stage(current_ui_stage, "start", STAGE_NAMES[current_ui_stage], payload)
         elif kind == "result":
             candidates = payload or []
-    cached_sq = _QIL_CACHE.get(qil_key)
+    cached_sq = readings.get(qil_key)
+    # A reading by rules means the LLMs were down: let the next search try them again.
+    if cached_sq is not None and not known and not is_llm and cached_sq.source != "rules":
+        _QIL_CACHE[qil_key] = (now + QIL_CACHE_TTL_S, cached_sq)
     if cached_sq is not None and not cached_sq.is_research_query and not req.search_anyway:
         yield {"type": "error", "search_anyway": True,
                "message": "This does not look like a research topic. Describe the papers you want to find, or search anyway."}
         return
     yield _stage(current_ui_stage, "done", STAGE_NAMES[current_ui_stage], f"{len(candidates)} candidates")
 
-    # select_embedding_candidates writes its StructuredQuery into _QIL_CACHE under
+    # select_embedding_candidates writes its StructuredQuery into `readings` under
     # this same key (pipeline_core.py's Stage 0) — fetched once here and reused
     # below, regardless of provider (QIL's own Groq/OpenRouter key is independent
     # of the reasoning provider the user picked).
@@ -366,6 +391,8 @@ def pipeline_events(req):
     reply = pc.rank_byok(used_papers, query_brief, llm_config) if is_llm else None
     ranked_by = llm_config.model if reply is not None else "rules"
     if reply is None:
+        if is_llm:
+            notices.append(f"Your model ({llm_config.model or 'none given'}) could not rank these papers, so the free ranking was used.")
         reply, ranked_by = pc.rank_free(used_papers, query_brief, pc._get_secret("GROQ_API_KEY"))
     if reply is not None:
         used_papers = pc.predict_citations_direct(used_papers, reply, quality_modifier)
@@ -401,5 +428,7 @@ def pipeline_events(req):
         "tier": "byok" if is_llm else ("basic" if ranked_by == "rules" else "free"),
         "ranked_by": ranked_by,
         "weak_match": weak_match,
+        "notices": notices,
+        "degraded": degraded,
         "query_understanding": query_understanding.model_dump() if query_understanding else None,
     }

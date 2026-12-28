@@ -92,7 +92,7 @@ def _run(monkeypatch, utilities, research=True, **req):
 
     query = "graph learning"
     sq = StructuredQuery(intent="general", semantic_query=query, bm25_keywords=[], raw_brief=query, is_research_query=research)
-    monkeypatch.setattr(runner, "_QIL_CACHE", {hashlib.md5(pc.build_query_brief(query, "").lower().encode()).hexdigest(): sq})
+    monkeypatch.setattr(runner, "_QIL_CACHE", {hashlib.md5(pc.build_query_brief(query, "").lower().encode()).hexdigest(): (float("inf"), sq)})
     found = [_paper(f"p{i}", None) for i in range(3)]
     for p in found:
         p.cross_encoder_score = 0.75

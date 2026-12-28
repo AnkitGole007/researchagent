@@ -387,9 +387,10 @@ def test_brief_filters_reach_stage1_then_relax_when_candidates_starve():
 
 def test_not_terms_are_never_relaxed():
     """QIL's brief-extracted exclusions and the UI's exclude box both apply to
-    every attempt in the relax ladder, including the widest one (2.5) --
+    the hits, also after the relax ladder has dropped other filters (2.5) --
     an explicit exclusion is a hard user request, not a starvation-relaxable filter."""
 
+    seen = []
     table = _FakeTable(
         fts_rows=[{"arxiv_id": str(i)} for i in range(60)],
         vec_rows=[],
@@ -413,9 +414,12 @@ def test_not_terms_are_never_relaxed():
          patch.object(pc, "get_specter2_model", return_value=(None, None)), \
          patch.object(pc, "cross_encoder_rerank", side_effect=lambda ps, q, n3: ps), \
          patch.object(pc, "extract_abstract_highlights", side_effect=lambda ps, q: ps), \
+         patch.object(pc, "_allowed_ids", side_effect=lambda t, where, *a: seen.append(where) or {"3", "7"}), \
          patch.object(pc, "hydrate_papers", side_effect=lambda hits: [make_paper(h.arxiv_id) for h in hits]):
-        pc.select_embedding_candidates("brief", _START, _END, not_text="also-excluded", emit=lambda *a: None)
+        result = pc.select_embedding_candidates("brief", _START, _END, not_text="also-excluded", emit=lambda *a: None)
 
-    tried = [w for w in table.wheres if w]
-    assert all("survey" in w for w in tried), "QIL not_terms dropped during relaxation"
-    assert all("also-excluded" in w for w in tried), "UI exclude box dropped during relaxation"
+    assert any("authors LIKE" not in w for w in table.wheres if w), "the ladder never relaxed"
+    (where,) = seen
+    assert "survey" in where, "QIL not_terms dropped"
+    assert "also[ -]+excluded" in where, "UI exclude box dropped"
+    assert {p.arxiv_id for p in result} == {"3", "7"}

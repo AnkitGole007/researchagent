@@ -13,7 +13,7 @@ Before you start, it helps to know what we care about. We use these principles t
 - **Useful Tools:** We build things that are practical and easy to adopt.
 - **Public Benefit:** We prioritize safety over speed. Does this help humans?
 - **Open by Default:** We work in the open.
-- **Privacy First:** We never collect or store personal user data. We do not track users.
+- **Privacy First:** We do not build user profiles, store search history or track users. The app's About page says which services receive a search.
 - **Humility:** We own our mistakes and pivot when we learn new things.
 
 ---

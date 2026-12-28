@@ -15,9 +15,10 @@ import ipaddress
 import logging
 import os
 import re
+import secrets
 import time
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Callable, Optional
 
 import requests
 
@@ -54,6 +55,9 @@ def _day() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%d")
 
 
+_RANDOM_SALT = secrets.token_hex(16)
+
+
 def client_key(ip: str) -> str:
     """Salted hash of the address. IPv6 is keyed by /64, since one home
     connection usually gets a whole /64 and could rotate through it."""
@@ -62,7 +66,9 @@ def client_key(ip: str) -> str:
         norm = str(ipaddress.ip_network(f"{addr}/64", strict=False)) if addr.version == 6 else str(addr)
     except ValueError:
         norm = ip
-    salt = os.getenv("IP_HASH_SALT", "researchagent")
+    # A public default would let anyone with the hashes work the addresses back out.
+    # The servers must agree on it, so with the human check on its secret is the salt.
+    salt = os.getenv("IP_HASH_SALT") or os.getenv("TURNSTILE_SECRET_KEY") or _RANDOM_SALT
     return hashlib.sha256(f"{salt}|{norm}".encode()).hexdigest()[:24]
 
 
@@ -75,13 +81,18 @@ def _take(key: str, amount: float, limit: float, ttl_s: int, fail_open: bool) ->
         return fail_open
 
 
-def search_refusal(ip: str) -> Optional[str]:
+def search_refusal(ip: str, key_check: Callable[[], Optional[str]] = lambda: None) -> Optional[str]:
     """None if this search may run, else the message to show. BYOK included,
-    since a BYOK search still uses compute."""
+    since a BYOK search still uses compute. `key_check` runs between the two limits: a
+    refused key takes none of the day's shared searches, but it does count for the visitor,
+    so nobody can use the app to try out many keys."""
     if not RATE_LIMITS_ENABLED:
-        return None
+        return key_check()
     if not _take(f"ip_search:{client_key(ip)}:{_hour()}", 1, SEARCHES_PER_IP_HOUR, 3600, fail_open=True):
         return f"You have run {SEARCHES_PER_IP_HOUR} searches this hour. Please try again later."
+    problem = key_check()
+    if problem:
+        return problem
     if not _take(f"day_searches:{_day()}", 1, SEARCHES_PER_DAY, 86400, fail_open=True):
         return "The app has reached today's search limit. Please come back tomorrow. Recent searches still load from the cache."
     return None
@@ -148,5 +159,5 @@ def pass_ok(value: Optional[str], ip: str) -> bool:
         exp, key, sig = (value or "").split(".")
         return (hmac.compare_digest(sig, _pass_sig(f"{exp}.{key}"))
                 and key == client_key(ip) and int(exp) > time.time())
-    except ValueError:
+    except (ValueError, TypeError):  # TypeError: a letter outside ASCII in the signature
         return False

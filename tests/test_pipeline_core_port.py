@@ -47,7 +47,7 @@ def test_safe_parse_json_array_handles_fenced_and_garbage():
 
 def test_parse_not_terms():
     assert pc.parse_not_terms("video generation, Surveys;\nrobotics") == [
-        "video generation", "surveys", "robotics",
+        "video generation", "Surveys", "robotics",
     ]
     assert pc.parse_not_terms("") == []
 
@@ -58,9 +58,8 @@ def test_not_terms_where_builds_a_lancedb_clause():
     text doesn't exist until hydration now, and excluded rows shouldn't cost
     a search_k slot or a hydration fetch in the first place."""
     where = pc._not_terms_where(["video generation", "surveys"])
-    assert "title NOT LIKE '%video generation%'" in where
-    assert "abstract NOT LIKE '%video generation%'" in where
-    assert "title NOT LIKE '%surveys%'" in where
+    assert "video[ -]+generation" in where and "title" in where and "abstract" in where
+    assert where.count("NOT regexp_like") == 4
     assert pc._not_terms_where([]) is None
 
 

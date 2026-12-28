@@ -13,6 +13,7 @@ from typing import Optional, Tuple
 
 from . import limits
 from . import pipeline_core as pc
+from .keys import scrub
 from .store import get_store
 
 SUMMARY_MODEL = os.getenv("SUMMARY_OPENROUTER_MODEL", "deepseek/deepseek-v4.1-flash")
@@ -46,7 +47,7 @@ def _try(paper: "pc.Paper", cfg: "pc.LLMConfig") -> Optional[str]:
     try:
         text = pc.summarize_paper_plain_english(paper, cfg)
     except Exception as e:  # noqa: BLE001 - any provider error means "try the next source"
-        logging.warning("[summary] %s failed for %s: %s", cfg.model, paper.arxiv_id, e)
+        logging.warning("[summary] %s failed for %s: %s", cfg.model, paper.arxiv_id, scrub(e, cfg.api_key))
         return None
     text = (text or "").replace("**", "").strip()  # card renders plain text
     return text or None

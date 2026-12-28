@@ -36,6 +36,9 @@ class MemoryStore:
 
     def take(self, key: str, amount: float, limit: float, ttl_s: int) -> bool:
         with self._lock:
+            # Every search passes here. Without this, a result nobody asks for again stays for good.
+            for k in [k for k, d in self._docs.items() if d.get("expire_at") and d["expire_at"] <= time.time()]:
+                del self._docs[k]
             doc = self._live("counters", key)
             used = doc["n"] if doc else 0
             if used + amount > limit:

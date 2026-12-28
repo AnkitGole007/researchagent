@@ -29,8 +29,8 @@ class SearchRequest(BaseModel):
     provider: Provider = Field("basic", description="Reasoning provider. \"basic\" = no user key: free Groq ranking, else rules + CrossEncoder")
     max_results: int = Field(20, ge=1, le=20, description="How many top-ranked papers to recommend (out of however many classify as relevant)")
     search_anyway: bool = Field(False, description="Search even if the query does not look like a research topic")
-    api_key: Optional[str] = Field(None, description="Provider API key (in-memory only, never persisted)")
-    model: Optional[str] = Field(None, description="Chat model id for the chosen provider")
+    api_key: Optional[str] = Field(None, max_length=500, description="Provider API key (in-memory only, never persisted)")
+    model: Optional[str] = Field(None, max_length=200, description="Chat model id for the chosen provider")
 
 
 class PaperOut(BaseModel):
@@ -100,8 +100,8 @@ class SummaryRequest(BaseModel):
 
     arxiv_id: str = Field(..., max_length=64, pattern=r"^[A-Za-z0-9.:/_-]+$")
     provider: Provider = "basic"
-    api_key: Optional[str] = None
-    model: Optional[str] = None
+    api_key: Optional[str] = Field(None, max_length=500)
+    model: Optional[str] = Field(None, max_length=200)
 
 
 class PassRequest(BaseModel):

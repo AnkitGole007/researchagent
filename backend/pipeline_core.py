@@ -34,10 +34,12 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from functools import lru_cache, wraps
+from functools import lru_cache, partial, wraps
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
+
+from .keys import scrub
 
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 os.environ.setdefault("TRANSFORMERS_TIMEOUT", "120")
@@ -169,7 +171,29 @@ def _classic_date_cutoff(target_percentile: float = CLASSIC_AGE_PERCENTILE) -> O
     return (datetime.now() - timedelta(days=result_days)).strftime("%Y-%m-%d")
 
 
-@lru_cache(maxsize=1)
+LOAD_RETRY_S = 30
+
+
+def _load_once(fn, lock=None):
+    """Run fn once and keep its result. A failed load (None, (None, None) or {}) is kept for
+    LOAD_RETRY_S only, so a short outage does not last until the restart, and one search
+    does not repeat a failing load for every paper."""
+    lock = lock or threading.Lock()
+    kept: Dict[str, Any] = {}
+
+    @wraps(fn)
+    def wrapper():
+        with lock:
+            if not kept or time.monotonic() >= kept["until"]:
+                value = fn()
+                failed = value is None or value == (None, None) or value == {}
+                kept.update(value=value, until=time.monotonic() + LOAD_RETRY_S if failed else math.inf)
+            return kept["value"]
+    wrapper.cache_clear = kept.clear
+    return wrapper
+
+
+@_load_once
 def _cached_classic_date_cutoff() -> Optional[str]:
     return _classic_date_cutoff()
 
@@ -506,16 +530,17 @@ def download_corpus_artifacts(state: Optional[Dict[str, Any]] = None) -> None:
         logging.warning("[download_corpus_artifacts] build_meta.json sync failed: %s", e)
 
 
-def warm_models() -> None:
-    """Load the three models at startup, so the first search does not pay for it.
-    Separate from download_corpus_artifacts(), which returns early on a local corpus."""
+def warm_models() -> bool:
+    """Load the three models at startup, so the first search does not pay for it. True when
+    all three work. Separate from download_corpus_artifacts(), which returns early on a local corpus."""
     try:
-        get_specter2_model()
-        get_cross_encoder_model()
+        ready = get_specter2_model()[0] is not None
+        ready = get_cross_encoder_model() is not None and ready
         get_local_embed_model()
-        logging.info("[warmup] All models pre-loaded.")
+        return ready
     except Exception as e:  # noqa: BLE001 - the first search loads them instead
         logging.warning("[warmup] Model pre-load failed (non-fatal): %s", e)
+        return False
 
 
 def read_build_meta() -> Dict[str, Any]:
@@ -569,7 +594,8 @@ def parse_not_terms(not_text: str) -> List[str]:
     if not not_text:
         return []
     parts = re.split(r"[,\n;]+", not_text)
-    return [p.strip().lower() for p in parts if p.strip()]
+    parts = [p.strip(" \t\r\"'`\u201c\u201d\u2018\u2019") for p in parts]  # "survey" in quotes means the word
+    return [p for p in parts if p]  # case kept: _not_terms_where tells LLMs from news by it
 
 
 def extract_venue(comment: str) -> Optional[str]:
@@ -597,6 +623,10 @@ def _parse_submitted_date(raw: str) -> datetime:
         return datetime(2024, 1, 1)
 
 
+class CorpusUnavailable(Exception):
+    """The paper database could not be read. Never the same thing as "no papers found"."""
+
+
 def count_papers_in_range(start_date: date, end_date: date) -> int:
     """
     Cheap existence check for the UI's "Fetch & Filter" step (F1/2.2) -- a
@@ -608,13 +638,12 @@ def count_papers_in_range(start_date: date, end_date: date) -> int:
     """
     table = get_lancedb_table()
     if table is None:
-        return 0
+        raise CorpusUnavailable("no table")
     where_str = _date_where(start_date.isoformat(), end_date.isoformat())
     try:
         return table.count_rows(filter=where_str)
     except Exception as exc:
-        logging.error("[count_papers_in_range] Query failed: %s", exc)
-        return 0
+        raise CorpusUnavailable("count failed") from exc
 
 
 def _hydrate_v2(hits: List["_Stage1Hit"], table) -> List[Paper]:
@@ -628,8 +657,7 @@ def _hydrate_v2(hits: List["_Stage1Hit"], table) -> List[Paper]:
     try:
         rows = {r["work_id"]: r for r in table.search().where(where).select(cols).limit(len(hits)).to_list()}
     except Exception as exc:
-        logging.error("[hydrate_papers] Query failed: %s", exc)
-        return []
+        raise CorpusUnavailable("reading the papers failed") from exc
     try:
         cited = {r["work_id"]: r["citation_count"] for r in _signals_table().search().where(where)
                  .select(["work_id", "citation_count"]).limit(len(hits)).to_list()}
@@ -694,8 +722,7 @@ def hydrate_papers(hits: List["_Stage1Hit"]) -> List[Paper]:
     try:
         df = query_table(table, filter=f"arxiv_id IN ({id_list})", columns=cols)
     except Exception as exc:
-        logging.error("[hydrate_papers] Query failed: %s", exc)
-        return []
+        raise CorpusUnavailable("reading the papers failed") from exc
 
     rows_by_id = {str(r.get("arxiv_id") or ""): r for _, r in df.iterrows()}
 
@@ -898,7 +925,7 @@ def call_llm(
 
         except Exception as e:
             if attempt == max_retries - 1:
-                print(f"LLM call failed ({label}): {e}")
+                logging.warning("LLM call failed (%s): %s", label, scrub(e, llm_config.api_key))
                 raise e
             base = 2 * (attempt + 1)
             time.sleep(base + random.uniform(0, base * 0.5))
@@ -944,23 +971,11 @@ def safe_parse_json_array(raw: str) -> Optional[List[Dict[str, Any]]]:
 # Embeddings
 # =========================
 
-_MODEL_LOAD_LOCK = threading.Lock()
+# One lock for all model loaders, so only one model loads at a time.
+_load_model = partial(_load_once, lock=threading.Lock())
 
 
-def _load_once(fn):
-    """lru_cache(maxsize=1), plus one lock shared by all model loaders. Without it a
-    search that arrives during warm_models() loads the same model a second time."""
-    cached = lru_cache(maxsize=1)(fn)
-
-    @wraps(fn)
-    def wrapper():
-        with _MODEL_LOAD_LOCK:
-            return cached()
-    wrapper.cache_clear = cached.cache_clear
-    return wrapper
-
-
-@_load_once
+@_load_model
 def get_local_embed_model():
     # Imported here, not at the top: it pulls in torch and took 34 of the 38 s that
     # Cloud Run needed to start, and the page does not need it.
@@ -968,7 +983,7 @@ def get_local_embed_model():
     return SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
 
 
-@lru_cache(maxsize=1)
+@_load_once
 def _get_lancedb_table_cached():
     """Connect to LanceDB (R2 via env vars, or local CORPUS_DATA_DIR) and return the papers table."""
     local_path = os.environ.get("CORPUS_DATA_DIR") or None
@@ -1006,7 +1021,7 @@ def get_lancedb_table():
 # Task 34 — SPECTER2 adhoc_query Stage 2 adapter
 # =========================
 
-@_load_once
+@_load_model
 def get_specter2_model():
     """
     Load SPECTER2 base + adhoc_query adapter for asymmetric scientific retrieval.
@@ -1106,20 +1121,55 @@ def _join_where(*parts: Optional[str]) -> Optional[str]:
 
 def _not_terms_where(terms: List[str]) -> Optional[str]:
     """
-    NOT-LIKE clause excluding each term from title or abstract (2.5) -- was a
-    post-hoc filter over hydrated Paper.title/.abstract text after Stage 1;
-    that text doesn't exist until hydration now (2.4), and pushing it into the
-    query is strictly better anyway (excluded rows never cost a search_k slot
-    or a hydration fetch). Never relaxed -- an explicit exclusion is kept even
+    Clause excluding each term from title or abstract (2.5), applied to the
+    Stage 1 hits by _allowed_ids. Never relaxed -- an explicit exclusion is kept even
     when other filters drop, same principle as the UI date window.
     """
     from data_pipeline.schema import _escape_sql
     clauses = []
     for t in terms:
-        t = _escape_sql(t.strip())
-        if t:
-            clauses.append(f"(title NOT LIKE '%{t}%' AND abstract NOT LIKE '%{t}%')")
+        typed = [w for w in re.split(r"[\s-]+", t) if w]
+        words = [re.escape(w.lower()) for w in typed]
+        if not words:
+            continue
+        # Whole words in any case, with or without a plural s: "agent" must not remove "reagent".
+        # A short word keeps its last s, or "news" would remove every paper with "new".
+        # "LLMs" is a plural whatever its length: a small s after a capital.
+        last = words[-1]
+        if (len(last) >= 6 and last.endswith("s") and not last.endswith("ss")) or re.search(r"[A-Z]s$", typed[-1]):
+            words[-1] = last[:-1]
+        rx = _escape_sql("(^|[^a-z0-9])" + "[ -]+".join(words) + "(e?s)?([^a-z0-9]|$)")
+        clauses.append(" AND ".join(f"NOT regexp_like(lower(coalesce({col}, '')), '{rx}')" for col in ("title", "abstract")))
     return " AND ".join(clauses) if clauses else None
+
+
+def _allowed_ids(table, not_where: str, fts_ranks: Dict[str, int], vec_ranks: Dict[str, int],
+                 vec_distances: Dict[str, float]) -> set:
+    """
+    Ids among the Stage 1 hits that pass the exclusions. Checked after the search: as a search
+    filter it reads every title and abstract in the date range (83 s for two years on Cloud Run).
+    The best hits come first, and all of them only when an excluded word is so common that too
+    few are left. An error here stops the search: excluded papers must not come through.
+    """
+    from data_pipeline.schema import _escape_sql, query_table, use_v2
+    id_col = "work_id" if use_v2() else "arxiv_id"
+    n_all = len(set(fts_ranks) | set(vec_ranks))
+    for n, quota in ((4 * STAGE2_N, STAGE2_N), (n_all, 0)):  # quota 0 with n_all: every hit
+        ids = [h.arxiv_id for h in _stage2_select_and_cut(fts_ranks, vec_ranks, vec_distances, n2=n, quota=quota)]
+        if not ids:
+            return set()
+        id_list = ", ".join(f"'{_escape_sql(i)}'" for i in ids)
+        try:
+            found = query_table(table, filter=f"{id_col} IN ({id_list}) AND {not_where}", columns=[id_col])
+        except Exception as exc:
+            raise CorpusUnavailable("checking the exclusions failed") from exc
+        allowed = set(found[id_col])
+        if len(allowed) >= STAGE2_N or n >= n_all:
+            break
+    return allowed
+
+
+KEYWORDS_ONLY = "Search by meaning was not available, so these papers were found by keywords only."
 
 
 def _lancedb_hybrid_stage1(
@@ -1128,6 +1178,7 @@ def _lancedb_hybrid_stage1(
     q_vec: Optional[np.ndarray],
     search_k: int = STAGE1_SEARCH_K,
     extra_where: Optional[str] = None,
+    emit=lambda msg, level="": None,
 ) -> tuple:
     """
     LanceDB FTS + vector search, id-only (F1/2.2/2.4) -- no pre-fetched pool to
@@ -1149,6 +1200,7 @@ def _lancedb_hybrid_stage1(
     fts_ranks: Dict[str, int] = {}
     vec_ranks: Dict[str, int] = {}
     vec_distances: Dict[str, float] = {}
+    fts_error = None
 
     try:
         fts_q = table.search(fts_query, query_type="fts").select([id_col]).limit(search_k)
@@ -1160,6 +1212,9 @@ def _lancedb_hybrid_stage1(
                 fts_ranks[aid] = rank
     except Exception as exc:
         logging.warning("[Stage1/FTS] LanceDB FTS failed: %s", exc)
+        fts_error = exc
+        if q_vec is None:
+            raise CorpusUnavailable("both searches failed") from exc
 
     if q_vec is not None:
         try:
@@ -1187,6 +1242,11 @@ def _lancedb_hybrid_stage1(
                         vec_distances[aid] = float(dist)
         except Exception as exc:
             logging.warning("[Stage1/Vec] LanceDB vector search failed: %s", exc)
+            if fts_error is not None:
+                raise CorpusUnavailable("both searches failed") from exc
+            emit(KEYWORDS_ONLY, "degraded")
+    if fts_error is not None:
+        emit("Search by keywords was not available, so these papers were found by meaning only.", "degraded")
 
     return fts_ranks, vec_ranks, vec_distances
 
@@ -1309,7 +1369,7 @@ def _stage2_select_and_cut(
     return dense_taken + fts_taken
 
 
-@_load_once
+@_load_model
 def get_cross_encoder_model():
     try:
         from sentence_transformers import CrossEncoder
@@ -1414,9 +1474,8 @@ def select_embedding_candidates(
             sq = qil_cache.get(_qil_cache_key)
 
             if sq is None:
-                groq_key = os.getenv("GROQ_API_KEY", "").strip()
-                if not groq_key and llm_config and llm_config.provider == "groq" and llm_config.api_key:
-                    groq_key = llm_config.api_key.strip()
+                own_groq = llm_config.api_key if llm_config and llm_config.provider == "groq" else ""
+                groq_key = own_groq or os.getenv("GROQ_API_KEY", "").strip()
                 or_key = _get_secret("OPENROUTER_API_KEY")
 
                 from . import limits
@@ -1479,6 +1538,8 @@ def select_embedding_candidates(
 
     fts_query_str = bm25_query if bm25_query else query_brief
     lancedb_table = get_lancedb_table()
+    if q_vec_stage1 is None:
+        emit(KEYWORDS_ONLY, "degraded")
 
     ui_date_where = _date_where(start_date.isoformat(), end_date.isoformat())
     quality_where = resolve_quality_lancedb_filter(sq.quality_modifier) if sq else None
@@ -1519,15 +1580,18 @@ def select_embedding_candidates(
         # (fixed depth, D8; a correctness bug used to make "wider" the only
         # working lever, that bug is gone). Entity filters relax before QIL's
         # date window: `authors` is a JSON-encoded column, so a common surname
-        # over-matches, whereas a stated year is rarely accidental. The UI date
-        # window and exclusions are never dropped.
+        # over-matches, whereas a stated year is rarely accidental. The quality
+        # filter goes last: "classic" means papers older than most date ranges
+        # reach. The UI date window and exclusions are never dropped.
         attempts: List[tuple] = [
-            (None, (quality_where, date_where, entity_where, not_where)),
+            (None, (quality_where, date_where, entity_where)),
         ]
         if entity_where:
-            attempts.append(("the author/venue filter dropped", (quality_where, date_where, not_where)))
+            attempts.append(("the author/venue filter dropped", (quality_where, date_where)))
         if date_where:
-            attempts.append(("the brief's date window dropped, UI window kept", (quality_where, not_where)))
+            attempts.append(("the brief's date window dropped, UI window kept", (quality_where,)))
+        if quality_where:
+            attempts.append(("the quality filter dropped", ()))
 
         n_candidates = 0
         for relax_label, where_parts in attempts:
@@ -1539,11 +1603,26 @@ def select_embedding_candidates(
                 )
             extra_where = _join_where(ui_date_where, *where_parts)
             fts_ranks, vec_ranks, vec_distances = _lancedb_hybrid_stage1(
-                lancedb_table, fts_query_str, q_vec_stage1, extra_where=extra_where,
+                lancedb_table, fts_query_str, q_vec_stage1, extra_where=extra_where, emit=emit,
             )
             n_candidates = len(set(fts_ranks) | set(vec_ranks))
             if n_candidates >= STAGE1_MIN_CANDIDATES:
                 break
+        # "warning" and "degraded" messages stay on the results page (runner.py's notices).
+        # "degraded" also means that the same search may do better in a few minutes.
+        dropped = [text for text, where in (
+            ("the author or venue in your text", entity_where),
+            ("the years in your text", date_where),
+            (f'the word "{sq.quality_modifier}"' if sq else "", quality_where),
+        ) if where and where not in where_parts]
+        if dropped:
+            emit(f"Too few papers matched every condition, so this search ignored {' and '.join(dropped)}.", "warning")
+
+        if not_where:
+            allowed = _allowed_ids(lancedb_table, not_where, fts_ranks, vec_ranks, vec_distances)
+            fts_ranks, vec_ranks, vec_distances = (
+                {aid: v for aid, v in d.items() if aid in allowed} for d in (fts_ranks, vec_ranks, vec_distances))
+            n_candidates = len(allowed)
 
         n_both = sum(1 for aid in fts_ranks if aid in vec_ranks)
         n_fts_only = len(fts_ranks) - n_both
@@ -1572,6 +1651,8 @@ def select_embedding_candidates(
     emit("⏱ Stage 3: Cross-Encoder precision reranking...")
     stage3_papers = cross_encoder_rerank(stage2_papers, stage3_query, n3=max_candidates)
     emit(f"✅ Cross-Encoder selected {len(stage3_papers)} final candidates.")
+    if stage3_papers and stage3_papers[0].cross_encoder_score is None:
+        emit("The detailed relevance check was not available, so the order is less precise than usual.", "degraded")
 
     return stage3_papers
 
@@ -1770,7 +1851,7 @@ def _cohort_stats_table():
     return get_or_create_cohort_stats_table(db)
 
 
-@lru_cache(maxsize=1)
+@_load_once
 def load_cohort_stats() -> Dict[str, dict]:
     """
     Loads the whole cohort_stats table into memory once per process (it's a
@@ -2006,7 +2087,7 @@ def rank_byok(papers: List[Paper], query_brief: str, llm_config: LLMConfig) -> O
         raw = call_llm(_rank_prompt(query_brief, papers, bullets=True), llm_config,
                        label="rank_batch", max_output_tokens=4000)
     except Exception as e:  # noqa: BLE001 - any provider error means "use the free path"
-        logging.warning("[rank] BYOK %s failed: %s", llm_config.model, e)
+        logging.warning("[rank] BYOK %s failed: %s", llm_config.model, scrub(e, llm_config.api_key))
         return None
     reply = parse_rank_reply(raw, len(papers))
     if reply is None:

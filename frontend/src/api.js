@@ -20,6 +20,9 @@ function normalizePaper(p) {
 // Signed pass from POST /api/pass (Turnstile, launch plan L12), sent on every
 // search and summary. Null while Turnstile is off.
 let humanPass = null;
+// Called when the server refuses a pass that ran out or belongs to another address.
+let passRefused = () => {};
+export function onPassRefused(fn) { passRefused = fn; }
 // Base URL of the small summary service; "" means this server.
 let summaryBase = "";
 export function setSummaryBase(url) { summaryBase = url || ""; }
@@ -35,15 +38,25 @@ async function errorText(resp) {
   } catch { return fallback; }
 }
 
+// Null when the server gave no good answer. The page then stays locked, because it
+// cannot know whether this server asks for the human check.
 export async function fetchConfig() {
-  try { return await (await fetch("/api/config")).json(); }
-  catch { return {}; }
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const resp = await fetch("/api/config", { signal: AbortSignal.timeout(20_000) });
+      const cfg = resp.ok ? await resp.json() : null;
+      if (typeof cfg?.turnstile_site_key === "string") return cfg;
+    } catch { /* try again */ }
+    if (attempt < 3) await new Promise((r) => setTimeout(r, 1000));
+  }
+  return null;
 }
 
 export async function requestPass(token) {
   try {
     const resp = await fetch("/api/pass", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token }),
+      signal: AbortSignal.timeout(20_000), // the server itself waits 10 s for Cloudflare
     });
     if (!resp.ok) return false;
     humanPass = (await resp.json()).pass;
@@ -69,6 +82,7 @@ export async function streamSearch(req, { onStage, onDone, onError }) {
   }
 
   if (!resp.ok || !resp.body) {
+    if (resp.status === 403) passRefused();
     onError?.(await errorText(resp));
     return;
   }
@@ -130,6 +144,7 @@ export async function fetchSummary(arxiv_id, byok = {}) {
       headers: { "Content-Type": "application/json", ...guardHeaders() },
       body: JSON.stringify({ arxiv_id, ...byok }),
     });
+    if (resp.status === 403) passRefused();
     const body = resp.ok ? await resp.json() : {};
     return { status: resp.status, summary: body.summary || null, model: body.model || null };
   } catch {

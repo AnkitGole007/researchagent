@@ -1,5 +1,6 @@
+import HumanGate from "./HumanGate.jsx";
 import { useState, useEffect, useRef } from "react";
-import { streamSearch, fetchSummary, fetchConfig, requestPass, setSummaryBase } from "./api";
+import { streamSearch, fetchSummary, fetchConfig, setSummaryBase } from "./api";
 
 // Pipeline stages — labels for the loader and the "How it works" panel.
 // (Detail strings are also streamed live from the backend per stage.)
@@ -78,7 +79,7 @@ function pageNumbers(total, current) {
 }
 
 const KEY_HELP = {
-  openai: "Used in memory for this session only — never stored or sent anywhere but OpenAI.",
+  openai: "Get a key from platform.openai.com. Kept in memory for this session only.",
   gemini: "Get a key from Google AI Studio. Kept in memory for this session only.",
   groq: "Free at console.groq.com. Kept in memory for this session only.",
   anthropic: "Get a key from console.anthropic.com. Kept in memory for this session only.",
@@ -99,7 +100,7 @@ function LimitNote({ value, max, pad }) {
   return <div role="status" style={{ fontSize:11, color:"var(--dim)", padding:pad, lineHeight:1.4 }}>Limit reached: {max} characters. Longer text is cut.</div>;
 }
 
-function Card({ p, i, byok, onSummary }) {
+function Card({ p, i, byok, onSummary, byRules }) {
   const [open, setOpen] = useState(false);
   const [showAbstract, setShowAbstract] = useState(false);
   // Summaries are made on demand when a card opens (launch plan L4).
@@ -168,8 +169,9 @@ function Card({ p, i, byok, onSummary }) {
           )}
         </div>
         <div style={{ textAlign:"right", flexShrink:0 }}>
-          <div style={{ fontSize:20, fontWeight:700, fontFamily:"var(--mono)", color:(p.tooNew||p.gated)?"var(--warm)":"var(--teal)" }}>{(p.tooNew||p.gated)?"—":p.score}</div>
-          <div style={{ fontSize:8, color:"var(--dim)", textTransform:"uppercase", letterSpacing:"0.06em", marginTop:2 }}>{p.tooNew?"new":p.gated?"n/a":"attention"}</div>
+          {/* Rules ranking has no attention score, only relevance (byRules). */}
+          <div style={{ fontSize:20, fontWeight:700, fontFamily:"var(--mono)", color:(p.tooNew||p.gated)?"var(--warm)":"var(--teal)" }}>{byRules ? (p.relevance_basis === "cross_encoder" ? `${Math.round(p.rel*100)}%` : "—") : (p.tooNew||p.gated)?"—":p.score}</div>
+          <div style={{ fontSize:8, color:"var(--dim)", textTransform:"uppercase", letterSpacing:"0.06em", marginTop:2 }}>{byRules?"relevance":p.tooNew?"new":p.gated?"n/a":"attention"}</div>
         </div>
       </div>
 
@@ -455,6 +457,10 @@ function Rail({
   );
 }
 
+// Runtime settings of this server, fetched once and before any other call.
+const settings = fetchConfig();
+settings.then((cfg) => setSummaryBase(cfg?.summary_url));
+
 export default function App() {
   const [view, setView] = useState("home");
   const [q, setQ] = useState("");
@@ -486,50 +492,31 @@ export default function App() {
   const ref = useRef(null);
 
   useEffect(() => { localStorage.setItem("theme", theme); }, [theme]);
+  // The human check covers the page until it passes (HumanGate.jsx).
+  const [gateUp, setGateUp] = useState(true);
+  const [turnstile, setTurnstile] = useState(false);
+  useEffect(() => { settings.then((cfg) => setTurnstile(!!cfg?.turnstile_site_key)); }, []);
+  const warmed = useRef(false);
   useEffect(() => {
+    // After the check, not before: a server answers one call at a time, and a warm-up
+    // would hold the check back for up to a minute.
+    if (gateUp || warmed.current) return;
+    warmed.current = true;
     // After a quiet period the server still has to load its models. The open
     // /api/warm request keeps its CPU running, and the note shows only if it takes a while.
     const slow = setTimeout(() => setWaking(true), 2000);
     fetch("/api/health").then(r => r.json()).then(setHealth).catch(() => {})
       .then(() => fetch("/api/warm")).catch(() => {})
       .finally(() => { clearTimeout(slow); setWaking(false); });
-  }, []);
+  }, [gateUp]);
   const wakingNote = waking && (
     <p role="status" style={{ textAlign:"center", margin:"12px 0 0", fontSize:12, color:"var(--dim)" }}>
       Starting the search engine. Your first search may take up to a minute longer.
     </p>
   );
 
-  // Turnstile (launch plan L12). Off when the server has no site key. The
-  // widget stays hidden unless Cloudflare wants an interaction; a passed check
-  // is traded for an hour-long server pass, renewed at 50 minutes.
-  const [humanReady, setHumanReady] = useState(true);
-  useEffect(() => {
-    fetchConfig().then((cfg) => {
-      setSummaryBase(cfg.summary_url);
-      if (!cfg.turnstile_site_key) return;
-      setHumanReady(false);
-      const s = document.createElement("script");
-      s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
-      s.onload = () => {
-        const id = window.turnstile.render("#turnstile-box", {
-          sitekey: cfg.turnstile_site_key,
-          appearance: "interaction-only",
-          callback: async (token) => {
-            const ok = await requestPass(token);
-            setHumanReady(ok);
-            if (ok) setTimeout(() => window.turnstile.reset(id), 50 * 60 * 1000);
-            else setError("The human check failed. Reload the page to try again.");
-          },
-          "error-callback": () => setError("The human check could not run. Reload the page to try again."),
-        });
-      };
-      document.head.appendChild(s);
-    });
-  }, []);
-
   const needsKey = provider !== "basic" && provider !== "ollama_local";
-  const canSearch = q.trim() && humanReady && (!needsKey || apiKey.trim());
+  const canSearch = q.trim() && !gateUp && (!needsKey || apiKey.trim());
   // BYOK fields for on-demand summaries; empty for the free path.
   const byok = provider === "basic" ? {} : {
     provider, api_key: needsKey ? apiKey : null, model: model || MODELS[provider][0] || "",
@@ -539,6 +526,7 @@ export default function App() {
 
   const changeProvider = (next) => {
     setProvider(next);
+    setApiKey(""); // or the old provider's key would go to the new one
     setModel(next === "basic" ? "" : (MODELS[next][0] || ""));
   };
 
@@ -571,14 +559,14 @@ export default function App() {
         onDone: (res) => {
           started();
           setPapers(res.papers);
-          setMeta(res);
+          setMeta({ ...res, asked: { q, range, provider } }); // the form can change after the search
           setTimeout(() => { setView("results"); setRailOpen(false); }, 400);
         },
         onError: (msg, canSearchAnyway) => { started(); setError(msg); setOfferAnyway(!!canSearchAnyway); setView("home"); },
       }
     );
   };
-  const reset = () => { setView("home"); setQ(""); setPipeline(false); setStep(0); setStageDetails({}); setError(null); setPage(0); setRailOpen(true); };
+  const reset = () => { setView("home"); setQ(""); setStep(0); setStageDetails({}); setError(null); setPage(0); setRailOpen(true); };
 
   const primaryCount = meta ? meta.primary_count : papers.filter(p=>p.focus==="primary").length;
   const secondaryCount = meta ? meta.secondary_count : papers.filter(p=>p.focus==="secondary").length;
@@ -589,14 +577,18 @@ export default function App() {
   const totalPages = Math.max(1, Math.ceil(papers.length / PAGE_SIZE));
   const pagedPapers = papers.slice(page * PAGE_SIZE, page * PAGE_SIZE + PAGE_SIZE);
 
+  const asked = meta?.asked || { q, range, provider };
+  const byRules = meta?.ranked_by === "rules";
   const exportResults = () => {
     let md = `# Research Agent — Results\n\n`;
-    md += `**Query:** ${q}\n**Date range:** ${range}\n**Provider:** ${PROVIDER_LABELS[provider] || provider}\n\n---\n\n`;
+    md += `**Query:** ${asked.q}\n**Date range:** ${asked.range}\n**Provider:** ${PROVIDER_LABELS[asked.provider] || asked.provider}\n\n`;
+    (meta?.notices || []).forEach(n => { md += `> ${n}\n\n`; });
+    md += `---\n\n`;
     papers.forEach(p => {
       md += `## #${p.rank}: ${p.title}\n\n`;
       md += `- **Authors:** ${p.authors.join(", ")}\n`;
       md += `- **Venue:** ${p.venue || "N/A"}\n`;
-      md += `- **Attention score:** ${p.tooNew ? "Too new to rate" : p.gated ? "Ranked by relevance (not enough citation signal yet)" : p.score}\n`;
+      if (!byRules) md += `- **Attention score:** ${p.tooNew ? "Too new to rate" : p.gated ? "Ranked by relevance (not enough citation signal yet)" : p.score}\n`;
       md += `- **Focus:** ${p.focus}\n`;
       md += `- **Relevance:** ${(p.rel*100).toFixed(0)}%\n`;
       md += `- **Link:** ${p.arxiv}\n\n`;
@@ -615,13 +607,13 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
-  useEffect(() => { if (view==="home" && ref.current) ref.current.focus(); }, [view]);
+  useEffect(() => { if (view==="home" && !gateUp && ref.current) ref.current.focus(); }, [view, gateUp]);
 
   return (
-    <div className="app-root" data-theme={theme} style={{ minHeight:"100vh", background:"var(--cream)", color:"var(--fg)", fontFamily:"var(--sans)" }}>
-      <div id="turnstile-box" style={{ position:"fixed", bottom:12, left:"50%", transform:"translateX(-50%)", zIndex:50 }}/>
+    <>
+    <div data-theme={theme}><HumanGate settings={settings} theme={theme} onChange={setGateUp}/></div>
+    <div className="app-root" inert={gateUp} data-theme={theme} style={{ minHeight:"100vh", background:"var(--cream)", color:"var(--fg)", fontFamily:"var(--sans)" }}>
       <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400&family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap');
         :root {
           --cream: #FAF7F2;
           --card: #FFFFFF;
@@ -640,9 +632,9 @@ export default function App() {
           --error-bg: #FBEAEA;
           --error-border: #E9C4C4;
           --error-fg: #8A2B2B;
-          --serif: 'Source Serif 4', Georgia, serif;
-          --sans: 'DM Sans', system-ui, sans-serif;
-          --mono: 'JetBrains Mono', monospace;
+          --serif: 'Source Serif 4 Variable', Georgia, serif;
+          --sans: 'DM Sans Variable', system-ui, sans-serif;
+          --mono: 'JetBrains Mono Variable', monospace;
           --max: 620px;
         }
         [data-theme="dark"] {
@@ -796,7 +788,7 @@ export default function App() {
         <div style={{ background:"var(--teal-soft)", borderRadius:12, padding:16, marginBottom:22 }}>
           <div style={{ fontSize:10, fontWeight:700, color:"var(--teal)", textTransform:"uppercase", letterSpacing:"0.08em", marginBottom:8 }}>How ranking works</div>
           <p style={{ fontSize:12, lineHeight:1.6, color:"var(--fg)", marginBottom:0, opacity:0.85 }}>
-            The Moneyball engine blends three signals, each measured as a percentile against similar papers so no single field is favored just for having more citations or more co-authors: author track record (decaying as a paper ages), the paper's own citations so far, and an LLM's read of the abstract against your brief. A 2-year window is below the literature's minimum for true citation impact, so this measures <strong>early attention</strong>, not long-run impact — and when a paper's peer group has too little signal to compare against yet, it's ranked by relevance instead of showing a misleading number.
+            The Moneyball engine blends two signals: the paper's own citations so far, measured as a percentile against similar papers so no single field is favored just for having more citations, and an LLM's read of the abstract against your brief. A 2-year window is below the literature's minimum for true citation impact, so this measures <strong>early attention</strong>, not long-run impact — and when a paper's peer group has too little signal to compare against yet, it's ranked by relevance instead of showing a misleading number.
           </p>
         </div>
 
@@ -810,6 +802,11 @@ export default function App() {
             </div>
           ))}
         </div>
+
+        <div style={{ fontSize:10, fontWeight:700, color:"var(--dim)", textTransform:"uppercase", letterSpacing:"0.08em", marginBottom:10 }}>Where your search goes</div>
+        <p style={{ fontSize:12, color:"var(--fg)", lineHeight:1.7, marginBottom:20, opacity:0.85 }}>
+          We have no accounts, no ads and no visitor profiles. To read and rank a search, we send your text to an AI service: Groq, or OpenRouter when Groq is busy. If you use your own API key, your text and key also go to the provider you pick. We do not store your key. A search without a key stays on our server for up to 24 hours, with its text and results, so the same search loads fast. A search with your own key is not kept.{turnstile && " Cloudflare checks that you are a person."} The app runs on Google Cloud, which logs each request with its IP address for 30 days. Please do not type personal or secret information.
+        </p>
 
         <div style={{ fontSize:10, fontWeight:700, color:"var(--dim)", textTransform:"uppercase", letterSpacing:"0.08em", marginBottom:10 }}>Team</div>
         <p style={{ fontSize:12, color:"var(--fg)", lineHeight:1.7, marginBottom:20, opacity:0.85 }}>
@@ -945,7 +942,7 @@ export default function App() {
 
             <div style={{ textAlign:"center", marginTop:36, paddingBottom:48 }}>
               <p style={{ fontSize:12, color:"var(--dim)", marginBottom:10 }}>
-                Free · Open source · No sign-up · No tracking
+                Free · Open source · No sign-up · <button onClick={() => setAbout(true)} style={{ background:"none", border:"none", padding:0, font:"inherit", color:"var(--teal)", textDecoration:"underline", cursor:"pointer" }}>Where your search goes</button>
               </p>
               <div style={{ display:"inline-flex", gap:6, flexWrap:"wrap", justifyContent:"center" }}>
                 {["arXiv","OpenAlex","Semantic Scholar","Moneyball Engine"].map((t,i) => (
@@ -977,13 +974,13 @@ export default function App() {
                 {/* Fixed header — stays in place while the list below scrolls. */}
                 <div style={{ padding:"20px 20px 14px", borderBottom:"1px solid var(--line)", flexShrink:0 }}>
                   <div style={{ fontSize:12, color:"var(--dim)", marginBottom:4, textTransform:"uppercase", letterSpacing:"0.06em", fontWeight:600 }}>Results for</div>
-                  <div style={{ fontSize:17, fontFamily:"var(--serif)", fontWeight:600, lineHeight:1.3, marginBottom:8 }}>{q}</div>
+                  <div style={{ fontSize:17, fontFamily:"var(--serif)", fontWeight:600, lineHeight:1.3, marginBottom:8 }}>{asked.q}</div>
                   <div style={{ fontSize:11, color:"var(--dim)", display:"flex", gap:8, flexWrap:"wrap", alignItems:"center" }}>
-                    <span>{range}</span>
+                    <span>{asked.range}</span>
                     <span style={{opacity:0.3}}>·</span>
                     <span>{primaryCount} primary, {secondaryCount} secondary</span>
                     <span style={{opacity:0.3}}>·</span>
-                    <span>ranked by early attention</span>
+                    <span>ranked by {byRules ? "relevance" : "early attention"}</span>
                     {meta?.from_cache && (<><span style={{opacity:0.3}}>·</span><span>saved result from the last 24 hours</span></>)}
                     {meta?.ranked_by && (
                       <>
@@ -1005,12 +1002,15 @@ export default function App() {
 
                 {/* Scrollable list — the only part of the shell that scrolls; rail and header/footer stay put. */}
                 <div className="results-scroll" style={{ flex:1, minHeight:0, overflowY:"auto", padding:"16px 20px" }}>
+                  {(meta?.notices || []).map((n) => (
+                    <div key={n} role="status" style={{ padding:"10px 14px", marginBottom:14, borderRadius:10, border:"1px solid var(--line)", fontSize:12.5, lineHeight:1.5, color:"var(--dim)" }}>{n}</div>
+                  ))}
                   {meta?.weak_match && (
                     <div role="status" style={{ padding:"10px 14px", marginBottom:14, borderRadius:10, border:"1px solid var(--line)", fontSize:12.5, lineHeight:1.5, color:"var(--dim)" }}>
                       No strong matches in our database for this query and time range. These are the closest papers we found.
                     </div>
                   )}
-                  {pagedPapers.map((p,i) => <Card key={p.arxiv_id} p={p} i={i} byok={byok} onSummary={addSummary}/>)}
+                  {pagedPapers.map((p,i) => <Card key={p.arxiv_id} p={p} i={i} byok={byok} onSummary={addSummary} byRules={byRules}/>)}
 
                   {/*
                   T-65: "How these results were found" panel removed 2026-07-25
@@ -1091,5 +1091,6 @@ export default function App() {
         </div>
       )}
     </div>
+    </>
   );
 }

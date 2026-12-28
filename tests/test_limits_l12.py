@@ -36,6 +36,7 @@ def api(monkeypatch):
         yield dict(DONE)
 
     monkeypatch.setattr(main, "pipeline_events", fake_pipeline)
+    monkeypatch.setattr(main, "key_problem", lambda *a: None)  # no call to a real provider
     client = TestClient(main.app)
     client.runs = runs
     return client
@@ -198,6 +199,17 @@ def test_the_server_starts_without_the_model_libraries():
 
 def test_warm_waits_for_the_models(monkeypatch):
     calls = []
-    monkeypatch.setattr(pc, "warm_models", lambda: calls.append(1))
+    monkeypatch.setattr(pc, "warm_models", lambda: calls.append(1) or True)
     assert TestClient(main.app).get("/api/warm").json() == {"ready": True}
     assert calls == [1]
+
+
+def test_pass_with_a_non_ascii_signature_is_refused_not_an_error(monkeypatch):
+    monkeypatch.setenv("TURNSTILE_SECRET_KEY", "s")
+    assert limits.pass_ok(f"{int(time.time()) + 99}.{limits.client_key('1.2.3.4')}.\u00e9", "1.2.3.4") is False
+
+
+def test_config_fails_when_the_secret_is_set_without_a_site_key(api, monkeypatch):
+    monkeypatch.setenv("TURNSTILE_SECRET_KEY", "s")
+    monkeypatch.delenv("TURNSTILE_SITE_KEY", raising=False)
+    assert api.get("/api/config").status_code == 503

@@ -29,6 +29,7 @@ from fastapi.staticfiles import StaticFiles
 from . import limits
 from . import pipeline_core as pc
 from . import summaries
+from .keys import key_problem
 from .models import PassRequest, SearchRequest, SummaryOut, SummaryRequest
 from .runner import _make_llm_config, pipeline_events
 from .store import get_store
@@ -73,17 +74,26 @@ def _warm_corpus() -> None:
 def warm():
     """Return once the models are loaded. The page calls this on open: Cloud Run all but
     stops the CPU between requests, so the background load above stalls without one."""
-    if not LIGHT:
-        pc.warm_models()
-    return {"ready": True}
+    return {"ready": LIGHT or pc.warm_models()}
+
+
+# Every page view asks for health, and each answer reads the storage bucket. One a minute is enough.
+HEALTH_TTL_S = 60
+_health: dict = {"until": 0.0, "body": None}
 
 
 @app.get("/api/health")
 def health():
     if LIGHT:
         return {"status": "ok", "role": "light"}
-    table = pc.get_lancedb_table()
+    if time.monotonic() < _health["until"]:
+        return _health["body"]
+    if pc.get_lancedb_table() is None:
+        return JSONResponse({"status": "unavailable", "corpus_ready": False}, status_code=503)
     meta = pc.read_build_meta()
+    from data_pipeline.schema import use_v2
+    if not meta and use_v2():  # the table opened earlier, but cannot be read now
+        return JSONResponse({"status": "unavailable", "corpus_ready": False}, status_code=503)
 
     # F12: table-is-connected used to be the whole health check, so a corpus
     # that stopped updating 18 days ago still reported "ok" with no way to
@@ -98,14 +108,16 @@ def health():
         except ValueError:
             pass
 
-    return {
+    body = {
         "status": "ok",
-        "corpus_ready": table is not None,
+        "corpus_ready": True,
         "built_at": built_at,
         "corpus_size": meta.get("corpus_size"),
         "embedded_count": meta.get("embedded_count"),
         "days_stale": round(days_stale, 1) if days_stale is not None else None,
     }
+    _health.update(body=body, until=time.monotonic() + HEALTH_TTL_S)
+    return body
 
 
 def _client_ip(request: Request) -> str:
@@ -123,8 +135,13 @@ def _require_pass(request: Request, ip: str) -> None:
 @app.get("/api/config")
 def config():
     """Runtime settings for the page, so one built frontend serves every deploy."""
+    site_key = os.getenv("TURNSTILE_SITE_KEY", "").strip() if limits.turnstile_enabled() else ""
+    if limits.turnstile_enabled() and not site_key:
+        # Every search would be refused and the page could offer no check.
+        logging.error("[turnstile] TURNSTILE_SECRET_KEY is set, TURNSTILE_SITE_KEY is missing")
+        raise HTTPException(503, "The human check is not set up on this server.")
     return {
-        "turnstile_site_key": os.getenv("TURNSTILE_SITE_KEY", "") if limits.turnstile_enabled() else "",
+        "turnstile_site_key": site_key,
         "summary_url": os.getenv("SUMMARY_URL", ""),
     }
 
@@ -144,7 +161,10 @@ def _store_result(key, done: dict) -> None:
     summaries.remember_papers(done.get("papers") or [])
     if key:
         try:
-            get_store().put("results", key, done, limits.RESULT_CACHE_TTL_S)
+            # Rules ranking means the free models were busy, degraded that a search model was
+            # missing. Keep both for a short time only.
+            ttl = 600 if done.get("ranked_by") == "rules" or done.get("degraded") else limits.RESULT_CACHE_TTL_S
+            get_store().put("results", key, done, ttl)
         except Exception as e:  # noqa: BLE001 - a missed cache write only costs a rerun
             logging.error("[cache] result write failed: %s", e)
 
@@ -168,7 +188,8 @@ async def search(req: SearchRequest, request: Request):
     if cached is None:
         # Cached results stay available past every limit: they cost no LLM
         # call and no CrossEncoder run (launch plan guard "Rate and spend limits").
-        refusal = await asyncio.to_thread(limits.search_refusal, ip)
+        cfg = _make_llm_config(req)
+        refusal = await asyncio.to_thread(limits.search_refusal, ip, lambda: key_problem(cfg.provider, cfg.api_key))
         if refusal:
             raise HTTPException(429, refusal)
 
